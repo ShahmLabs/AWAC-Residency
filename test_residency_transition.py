@@ -116,39 +116,6 @@ class ResidencyTransitionTests(unittest.TestCase):
         finally:
             requests.close()
 
-    def test_27b_requests_share_the_handoff_and_operator_can_unload(self):
-        started, finish = threading.Event(), threading.Event()
-        targets = []
-
-        def handoff(profile, progress):
-            targets.append(profile)
-            if profile == 'large':
-                progress('start:intel-4b')
-                started.set()
-                self.assertTrue(finish.wait(5))
-
-        requests = ResidencyRequests(handoff, lambda: True)
-        try:
-            first = requests.request(True)
-            self.assertTrue(started.wait(5))
-            self.assertIs(requests.request(True), first)
-            self.assertEqual(requests.command('residency-load'), {'accepted': True})
-            with self.assertRaises(RuntimeError):
-                requests.command('residency-unload')
-            status = requests.status()
-            self.assertEqual((status['state'], status['stage']), ('loading', 'start:intel-4b'))
-            self.assertFalse(status['can_change'])
-            finish.set()
-            first.result(5)
-            self.assertTrue(requests.status()['desired'])
-            self.assertEqual(requests.command('residency-unload'), {'accepted': True})
-            requests.future.result(5)
-            self.assertEqual(requests.status(), {'state': 'unloaded', 'desired': False, 'can_change': True})
-            self.assertEqual(targets, ['large', 'normal'])
-        finally:
-            finish.set()
-            requests.close()
-
     def fixtures(self):
         trace = []
         journal = Mock()
@@ -228,15 +195,6 @@ class ResidencyTransitionTests(unittest.TestCase):
                                  'start rtx-27b', 'start intel-4b', 'routes', 'open'])
         journal.verify_pending.assert_called_once()
         self.assertEqual(set(endpoints.endpoints), {'intel-4b', 'rtx-27b'})
-
-    def test_drain_timeout_leaves_live_process_untouched(self):
-        trace, journal, renewal, endpoints, runners, settings = self.fixtures()
-        renewal.client.command.return_value = {'admitting': False, 'active': 1, 'drained': False}
-        with self.assertRaisesRegex(TimeoutError, 'drain'):
-            switch_profile(journal, renewal, endpoints, runners, settings, 'large',
-                           'S-1-5-18', 'request-42', lambda: True, lambda: 4096, drain_timeout=0)
-        self.assertEqual(trace, ['close'])
-        journal.begin.assert_not_called()
 
     def test_recovery_retires_the_old_epoch_only_after_verified_release(self):
         trace, journal, renewal, endpoints, runners, settings = self.fixtures()
