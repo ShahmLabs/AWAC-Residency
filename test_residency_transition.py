@@ -1,3 +1,21 @@
+"""Summary: Test residency transitions.
+Description: Test residency transitions. Exercise failed handoffs, pressure recovery and runner replacement with mocks.
+Name: test_residency_transition.py
+Component: AWAC
+Maintainer: HomeLab
+Execution: Manual
+Trigger: Developer
+Parameters: Unittest selection flags. All transition cases by default.
+Dependencies: Python unittest and local residency modules
+Permissions: Developer account
+Inputs: Mock runner and endpoint state
+Outputs: Test assertions
+Logging: Unittest output
+ExitCodes: 0 for passing tests, nonzero otherwise
+SideEffects: Changes mocked state only
+Recovery: Correct the failing transition and rerun the case
+Example: python -B -m unittest test_residency_transition
+"""
 import threading
 import unittest
 from contextlib import nullcontext
