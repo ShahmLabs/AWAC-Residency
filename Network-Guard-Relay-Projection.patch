@@ -1,0 +1,79 @@
+--- a/Ensure-DockerSharedNetwork.ps1
++++ b/Ensure-DockerSharedNetwork.ps1
+@@ -64,6 +64,57 @@
+     Write-Host $line
+ }
+ 
++function Confirm-AwacRelayProjection($gateway) {
++    $baseImage='sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016'
++    $immutableImage='sha256:1fbcccfd4084289ce1aec80a306f18bbb233797bf5f21a80548c6cac4b60f048'
++    $labels=$gateway.Config.Labels
++    if ($gateway.Name -cne '/awac-gateway' -or $gateway.State.Running -ne $true -or
++        $labels['com.docker.compose.project'] -cne 'local-ai' -or $labels['com.docker.compose.service'] -cne 'awac-gateway') {
++        throw 'AWAC relay ownership or running identity changed'
++    }
++    if ($gateway.HostConfig.ReadonlyRootfs -ne $true -or $gateway.HostConfig.Privileged -ne $false -or
++        (@($gateway.HostConfig.CapDrop) -join ',') -cne 'ALL' -or
++        (@($gateway.HostConfig.SecurityOpt) -join ',') -cne 'no-new-privileges:true') {
++        throw 'AWAC relay container security options changed'
++    }
++    $ports=$gateway.HostConfig.PortBindings
++    if ($ports.Count -ne 2) { throw 'AWAC relay published ports changed' }
++    foreach ($port in @('11434','11435')) {
++        $binding=@($ports["$port/tcp"])
++        if ($binding.Count -ne 1 -or $binding[0].HostIp -ne '127.0.0.1' -or $binding[0].HostPort -ne $port) { throw 'AWAC relay binding is not loopback-only' }
++    }
++    if ($gateway.HostConfig.DeviceRequests -or $gateway.HostConfig.Devices) { throw 'AWAC network relay has unexpected device access' }
++    $mounts=@{}
++    foreach ($mount in $gateway.Mounts) {
++        if ($mounts.ContainsKey($mount.Destination) -or $mount.RW -ne $false) { throw 'AWAC relay mount policy changed' }
++        $mounts[$mount.Destination]=$mount
++    }
++    $key=$mounts['/run/awac-key']
++    if ($key.Type -cne 'bind' -or $key.Source.Replace('\','/') -ine 'D:/Docker/Maintenance/AWAC-Docker-20261129-022252-666/key.bin') {
++        throw 'AWAC relay key mount identity changed'
++    }
++    $command=@($gateway.Config.Cmd) -join ' '
++    $rollbackCommand='python /awac/production_gateway.py'
++    $nativeCommand="$rollbackCommand --native-port 11437 --native-key-file /run/native-relay/key"
++    if ($gateway.Image -ceq $immutableImage) {
++        if ($command -cne $nativeCommand -or $mounts.Count -ne 2) { throw 'Immutable AWAC relay projection changed' }
++    } elseif ($gateway.Image -ceq $baseImage) {
++        $runtime=$mounts['/awac']
++        $source=if ($command -ceq $nativeCommand) {'D:/Docker/Maintenance/AWAC-Native-Relay-20261206/runtime'}
++                elseif ($command -ceq $rollbackCommand) {'D:/Docker/Maintenance/AWAC-Docker-20261129-022252-666/runtime'}
++        $count=if ($command -ceq $nativeCommand) {3} else {2}
++        if (-not $source -or $mounts.Count -ne $count -or $runtime.Type -cne 'bind' -or $runtime.Source.Replace('\','/') -ine $source) {
++            throw 'AWAC relay source or rollback projection changed'
++        }
++    } else { throw 'AWAC relay image is not approved' }
++    if ($command -ceq $nativeCommand) {
++        $nativeKey=$mounts['/run/native-relay']
++        if ($nativeKey.Type -cne 'volume' -or $nativeKey.Name -cne 'awac-native-relay-key-v1') {
++            throw 'AWAC native relay volume identity changed'
++        }
++    }
++}
++
+ function Invoke-DockerBounded {
+     param(
+         [string[]]$Arguments,
+@@ -167,10 +218,15 @@
+     if ('awac-gateway' -notin $running) { $awacIssues += 'AWAC gateway not running' }
+     else {
+         try {
+-            $gatewayNetworks = (Invoke-DockerBounded -Arguments @('inspect','awac-gateway','--format','{{json .NetworkSettings.Networks}}')) | ConvertFrom-Json -AsHashtable
++            $gateway = (Invoke-DockerBounded -Arguments @('inspect','--type','container','awac-gateway','--format','{{json .}}')) | ConvertFrom-Json -AsHashtable
++            Confirm-AwacRelayProjection $gateway
++            $gatewayNetworks = $gateway.NetworkSettings.Networks
+             if ($gatewayNetworks.Count -ne 2 -or -not $gatewayNetworks.Contains('awac-ollama-private') -or -not $gatewayNetworks.Contains($network)) { $awacIssues += 'AWAC gateway network drift' }
+-            else { foreach ($alias in @('ollama','local-ollama')) { if ($alias -notin $gatewayNetworks[$network].Aliases) { $awacIssues += 'AWAC gateway alias drift' } } }
++            elseif ((@($gatewayNetworks[$network].Aliases | Sort-Object -Unique) -join ',') -cne 'awac-gateway,local-ollama,ollama' -or
++                    (@($gatewayNetworks['awac-ollama-private'].Aliases | Sort-Object -Unique) -join ',') -cne 'awac-gateway') {
++                $awacIssues += 'AWAC gateway alias drift'
++            }
+-        } catch { $awacIssues += 'AWAC gateway inspection failed' }
++        } catch { $awacIssues += 'AWAC gateway inspection or projection verification failed' }
+     }
+ 
+     if ('local-whispersubs-gpu-worker' -in $members) { $awacIssues += 'Whisper worker exposed on shared network' }

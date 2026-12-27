@@ -1,0 +1,134 @@
+--- a/production_host_native.py
++++ b/production_host_native.py
+@@ -1,5 +1,5 @@
+ """Permanent protected controller entry point. Refuses to start without a verified activation receipt."""
+-import json,os,sys,time,threading,sqlite3,hashlib
++import json,os,sys,time,threading,sqlite3,hashlib,re
+ from contextlib import closing, contextmanager
+ from pathlib import Path
+ from boundaries import Boundary
+@@ -321,9 +321,10 @@
+         with (Path(state)/name).open('ab') as f:f.write(b'.')
+     except OSError:pass
+ 
+-def main(root, *, native_factory=None):
++def main(root, *, native_factory=None, benchmark_manifest_sha256=None):
+     if API().process_sid()!='S-1-5-18':raise PermissionError('SYSTEM required')
+     root=Path(root);state=root/'state'; lock=InstanceLock(state/'boot.lock'); runtime=None;pipes=[];telemetry=None;native=None
++    benchmark=None
+     progress_pulse(state)
+     stopping=threading.Event();watch_thread=None;loader_thread=None
+     try:
+@@ -649,6 +650,66 @@
+                 process.wait(timeout=10)
+                 return {'backend':backend,'exited_pid':proof['pid'],'epoch':current['epoch']}
+ 
++        def native_storage_status():
++            status={'fenced':storage_active(),'mode':runtime.host.bridge.u.status()['mode'],
++                    'gates':{n:{'closed':b.snapshot(),'active':b.active()} for n,b in boundaries.items()},
++                    'gateway':runtime.host.bridge.client.command('status')}
++            if (native is not None and ingress_suspended.is_set() and not status['fenced']
++                    and status['gateway']=={'admitting':False,'active':0,'drained':True}):
++                current=native.journal.active()
++                if current is not None and all(native.runners[role].resident_vram(proof) is not None
++                                               for role,proof in current['placements'].items()):
++                    status['recovery_proof']={'epoch':current['epoch'],'profile':current['profile'],
++                        'placements':{role:{k:proof[k] for k in ('pid','model','device')}
++                                      for role,proof in current['placements'].items()},
++                        'unlimited_lease':native.journal.large_requested() and any(
++                            lease['expires'] is None and not lease['released']
++                            for lease in current['leases'].values())}
++            return status
++
++        if benchmark_manifest_sha256 is not None:
++            if not re.fullmatch(r'[A-F0-9]{64}', benchmark_manifest_sha256):
++                raise ValueError('A reviewed native benchmark package SHA256 is required')
++            from benchmark_requests import BenchmarkRequests
++            from benchmark_worker import execute as execute_benchmark
++
++            def benchmark_authorized(sid):
++                with runtime.host.lock:
++                    deployment = state/'native-residency'/'fenced-benchmark.json'
++                    if not deployment.is_file():
++                        return False
++                    if json.loads(deployment.read_text(encoding='utf-8'))['phase'] != 'NativeInstalledFenced':
++                        return False
++                    if (stopping.is_set() or sid not in config['operators'] or native is None or not storage_owned
++                            or not storage_active() or acceptance.interrupted() or not healthy.is_set()
++                            or recovery.active or reservation.active() or gate.pending_update()
++                            or not availability.enabled()):
++                        return False
++                    acceptance.authorize(sid,starting=True)
++                    if ((state/'backend-rollback-requested.json').exists()
++                            or json.loads((state/'backend-transaction.json').read_text(encoding='utf-8-sig'))['phase'] != 'Deployed'
++                            or gate.live(config,allow_update=True) is not True):
++                        return False
++                    acceptance_check('maintenance')
++                    return True
++
++            def run_benchmark(case, run_id, cancelled):
++                return execute_benchmark(root,API(),benchmark_manifest_sha256,case,run_id,cancelled)
++
++            benchmark=BenchmarkRequests(benchmark_authorized,run_benchmark)
++
++            def benchmark_readback(sid,request):
++                with runtime.host.lock:
++                    if sid!='S-1-5-18' or not benchmark.active() or not storage_active():
++                        raise PermissionError('No active SYSTEM benchmark')
++                    if request=={'action':'native-storage-status'}:
++                        return native_storage_status()
++                    if request=={'action':'native-benchmark-launcher'}:
++                        with (root/'Start-AWACController.ps1').open('rb') as launcher:
++                            digest=hashlib.file_digest(launcher,'sha256').hexdigest().upper()
++                        return {'benchmark_manifest_sha256':benchmark_manifest_sha256,'launcher_sha256':digest}
++                    raise ValueError('Unsupported benchmark readback request')
++
+         def command(sid,r):
+             if native is not None and r=={'action':'status'}:
+                 if sid not in config['operators']:raise PermissionError('Operator denied')
+@@ -662,21 +723,12 @@
+                 if sid not in config['operators']:raise PermissionError('Operator denied')
+                 action=r.get('action') if isinstance(r,dict) else None
+                 if action=='native-storage-status' and r=={'action':'native-storage-status'}:
+-                    status={'fenced':storage_active(),'mode':runtime.host.bridge.u.status()['mode'],
+-                            'gates':{n:{'closed':b.snapshot(),'active':b.active()} for n,b in boundaries.items()},
+-                            'gateway':runtime.host.bridge.client.command('status')}
+-                    if (native is not None and ingress_suspended.is_set() and not status['fenced']
+-                            and status['gateway']=={'admitting':False,'active':0,'drained':True}):
+-                        current=native.journal.active()
+-                        if current is not None and all(native.runners[role].resident_vram(proof) is not None
+-                                                       for role,proof in current['placements'].items()):
+-                            status['recovery_proof']={'epoch':current['epoch'],'profile':current['profile'],
+-                                'placements':{role:{k:proof[k] for k in ('pid','model','device')}
+-                                              for role,proof in current['placements'].items()},
+-                                'unlimited_lease':native.journal.large_requested() and any(
+-                                    lease['expires'] is None and not lease['released']
+-                                    for lease in current['leases'].values())}
+-                    return status
++                    return native_storage_status()
++                if benchmark is not None:
++                    if action in ('native-benchmark-start','native-benchmark-status'):
++                        return benchmark.dispatch(sid,r)
++                    if benchmark.active() and action != 'ai-status':
++                        raise RuntimeError('Native screening owns the Maintenance fence')
+                 if storage_owned and r=={'action':'native-storage-acceptance-start'}:
+                     return acceptance_transition(sid,True)
+                 if (storage_owned and action=='native-storage-acceptance-ingress' and set(r)=={'action','open'}
+@@ -778,6 +830,9 @@
+         # Existing unresolved reservations still enter the dedicated recovery-only path above.
+         wud_pipe=Pipe('AWAC-WUD-Reservation-v2',['S-1-5-18'],wud_endpoint.dispatch)
+         pipes.append(wud_pipe);wud_pipe.start()
++        if benchmark is not None:
++            benchmark_pipe=Pipe('AWAC-Benchmark-Status',['S-1-5-18'],benchmark_readback)
++            pipes.append(benchmark_pipe);benchmark_pipe.start()
+         for name,fn in [('AWAC-Production',command),('AWAC-Workers',worker),('AWAC-Telemetry',telemetry.dispatch)]:
+             p=Pipe(name,config['operators'],fn);pipes.append(p);p.start()
+         # This worker only requests the pre-existing guard. Host and WUD locks
+@@ -894,6 +949,7 @@
+                     last_check=time.monotonic();runtime.host.lock.release()
+     finally:
+         stopping.set()
++        if benchmark is not None:benchmark.close()
+         if loader_thread is not None:loader_thread.join(.2)
+         if watch_thread is not None:watch_thread.join(.2)
+         if telemetry is not None:telemetry.close()

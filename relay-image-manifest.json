@@ -1,0 +1,20 @@
+{
+  "rollback_compose": {
+    "D:\\Docker\\Compose\\ollama\\compose.yaml": "8be9fe4683bce00798d345d440e02293aa79ee29fa933e653a05316b0490d6e5",
+    "D:\\Docker\\Compose\\ollama\\compose.stability.yaml": "12442d709c323b631ab7507ff33c9727356abf1eedd2da60af02b46922314dba"
+  },
+  "override": "022c2abf7de9d40f9e04f9d4dc7f49eaf1ddb845ab6f2dba4b6878204bb90907",
+  "runtime": {
+    "admission.py": "8d672ef6d3bdd538f0c6c0dd4ae7332958742d2eb320cbc79e01414a94e10d5e",
+    "control_http.py": "8564734fc210e791f1545acc86799f52b55f4381e4c945ab0447328a94ecd6d6",
+    "gateway.py": "ffb01ec541c603aecf3999d4c1f0b3e459168eb40142b9c18581a0cb242c0f09",
+    "gateway_control.py": "1c585ed8513fd052778c4073c1432e2b3a4277a1c1d5e2aa0e498fffae6a5deb",
+    "native_chat.py": "46ad0d0a8c40c6a9ccecb9a2e1c6cd7d2064f6961136fd1a522a4bef6efc9e72",
+    "production_gateway.py": "6740ba19020761f60bc2f48dd022a2f2b86713899a808db84ab8088e7e43bd1d",
+    "residency_control.py": "61f5f7cafb61792e88d5413819300da9e4099094e6447774a8388ed7978c4ca5"
+  },
+  "credential_volume": "awac-native-relay-key-v1",
+  "native_port": 11437,
+  "image": "python@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
+  "relay_image": "sha256:1fbcccfd4084289ce1aec80a306f18bbb233797bf5f21a80548c6cac4b60f048"
+}

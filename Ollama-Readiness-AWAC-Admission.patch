@@ -1,0 +1,62 @@
+--- a/Push-Ollama-Inference.ps1
++++ b/Push-Ollama-Inference.ps1
+@@ -24,5 +24,5 @@
+         $loaded=@($running.models | Where-Object { $_.name -eq $model })
+         if ($loaded.Count -ne 1) { throw "Model is not loaded: $model" }
+-        $inferenceLimit=if ($loaded[0].device -cmatch '^Vulkan[0-9]+$') { 120 } else { 30 }
++        $inferenceLimit=if ($loaded[0].device -cmatch '^Vulkan[0-9]+$') { 120 } else { 90 }
+         Write-Log "MODEL: $model is loaded"
+         $body=@{model=$model;prompt='Reply OK';stream=$false;think=$false;keep_alive=-1;options=@{num_predict=1}} | ConvertTo-Json -Depth 8
+@@ -67,8 +67,43 @@
+     Start-Sleep -Seconds $seconds
+     return ((Remaining $deadline 10) -ge 2)
+ }
++function Get-AwacProbeDeferral {
++    $python='C:\Program Files\AWAC\.venv\Scripts\python.exe'
++    $query=@"
++import json, sys
++sys.path.insert(0, r'C:\Program Files\AWAC')
++from win_pipe import client
++try:
++    reply = client('AWAC-Production', {'action':'native-storage-status'}, timeout=2)
++    field = 'gateway'
++except (OSError, TimeoutError):
++    reply = client('AWAC-Telemetry', {'action':'telemetry'}, timeout=2)
++    field = 'Transition'
++if reply.get('ok') is not True:
++    raise RuntimeError('AWAC status unavailable')
++print(json.dumps({field: reply['result'][field]}))
++"@
++    try {
++        $raw=& $python -I -B -c $query 2>$null
++        if ($LASTEXITCODE -ne 0) { return }
++        $status=$raw | ConvertFrom-Json -ErrorAction Stop
++        if ($status.Transition -cin @('Committed maintenance','normal -> maintenance','maintenance -> normal')) {
++            return 'AWAC maintenance is active or transitioning'
++        }
++        $gateway=$status.gateway
++        if ($gateway.admitting -isnot [bool] -or $null -eq $gateway.active) { return }
++        if (-not $gateway.admitting) { return 'AWAC ingress is fenced' }
++        if ($gateway.active -gt 0) { return 'AWAC is already serving inference' }
++    } catch { return }
++}
+ function Invoke-InferenceCycle {
+     Write-Log 'START: Ollama inference readiness check'
++    $defer=Get-AwacProbeDeferral
++    if ($defer) { Write-Log "DEFER: $defer"; return 0 }
+     # Start the recovery window after the initial check; keep the total below task cadence.
+     $first=Test-Inference 135
++    if (-not $first.Up -and (Get-AwacProbeDeferral) -cin @('AWAC ingress is fenced','AWAC maintenance is active or transitioning')) {
++        Write-Log 'DEFER: AWAC fenced ingress during the local readiness check'
++        return 0
++    }
+     $status=if ($first.Up) {'up'} else {'down'}
+@@ -80,6 +115,8 @@
+     Write-Log 'RECOVERY: local checks every 10s for up to four minutes, independent of DOWN delivery'
+     $last=$first
+     while (Wait-RecoveryTick $deadline) {
++        $defer=Get-AwacProbeDeferral
++        if ($defer) { Write-Log "RECOVERY DEFER: $defer"; break }
+         $last=Test-Inference $deadline
+         if (-not $last.Up) { Write-Log "RECOVERY WAIT: $($last.Message)"; continue }
+         # No intermediate DOWN pushes. Only a fresh, successful inference authorizes an UP push.

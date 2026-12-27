@@ -1,0 +1,27 @@
+services:
+  awac-gateway:
+    command:
+      - python
+      - /awac/production_gateway.py
+      - --native-port
+      - '11437'
+      - --native-key-file
+      - /run/native-relay/key
+    volumes:
+      - type: bind
+        source: D:/Docker/Maintenance/AWAC-Native-Relay-20261206/runtime
+        target: /awac
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: volume
+        source: awac-native-relay-key
+        target: /run/native-relay
+        read_only: true
+        volume:
+          nocopy: true
+
+volumes:
+  awac-native-relay-key:
+    external: true
+    name: awac-native-relay-key-v1
