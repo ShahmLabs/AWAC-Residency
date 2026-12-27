@@ -1,0 +1,164 @@
+--- a/Watch-Docker-Network.ps1
++++ b/Watch-Docker-Network.ps1
+@@ -197,6 +197,70 @@
+     $remaining=[math]::Max(0,[math]::Max(1800-$quietSeconds,600-$clearSeconds))
+     return @{QuietMinutes=[math]::Min(30,[math]::Floor($quietSeconds/60));ClearMinutes=[math]::Min(10,[math]::Floor($clearSeconds/60));RemainingMinutes=[math]::Ceiling($remaining/60)}
+ }
++function Get-VmPagingSample([string]$text,$previous,[long]$now) {
++    $boot=[regex]::Match($text,'(?im)^([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\r?$')
++    $swapIn=[regex]::Match($text,'(?m)^pswpin (\d+)\r?$')
++    $swapOut=[regex]::Match($text,'(?m)^pswpout (\d+)\r?$')
++    if (-not ($boot.Success -and $swapIn.Success -and $swapOut.Success)) { return }
++    $sample=@{Boot=$boot.Groups[1].Value; At=$now; In=[long]$swapIn.Groups[1].Value; Out=[long]$swapOut.Groups[1].Value}
++    $rate=$null
++    if ($null -ne $previous -and $sample.Boot -eq $previous.Boot) {
++        $seconds=$now-[long]$previous.At
++        if ($seconds -gt 0 -and $seconds -le 150 -and $sample.In -ge $previous.In -and $sample.Out -ge $previous.Out) {
++            $rate=@{In=($sample.In-$previous.In)/$seconds; Out=($sample.Out-$previous.Out)/$seconds}
++        }
++    }
++    return @{Sample=$sample;Rate=$rate}
++}
++function Get-AwacWhisperIntent {
++    $python='C:\Program Files\AWAC\.venv\Scripts\python.exe'
++    $query=@"
++import json, sys
++sys.path.insert(0, r'C:\Program Files\AWAC')
++from win_pipe import client
++
++def request(pipe, action):
++    reply = client(pipe, {'action':action}, timeout=2)
++    if reply.get('ok') is not True:
++        raise RuntimeError('AWAC status unavailable')
++    return reply['result']
++
++first = request('AWAC-Production','status')
++storage = request('AWAC-Production','native-storage-status')
++telemetry = request('AWAC-Telemetry','telemetry')
++last = request('AWAC-Production','status')
++if first != last or first.get('ready') is not True or first.get('target') is not None or first.get('fault') is not False:
++    raise RuntimeError('AWAC mode is changing or unavailable')
++print(json.dumps({'mode':first['mode'],'lease':telemetry['Training lease'],'whisper':storage['gates']['whisper']}))
++"@
++    $reply=Bounded $python @('-I','-B','-c',$query) 10
++    if ($reply.OK) { try { return $reply.Text | ConvertFrom-Json -AsHashtable } catch { return } }
++}
++
++function Get-AwacWhisperWorkerHealth($worker,$intent,$previous,[long]$now) {
++    if ($worker.Name -ceq '/local-whispersubs-gpu-worker' -and $worker.Id -cmatch '^[a-f0-9]{64}$' -and $worker.State.OOMKilled -eq $true) {
++        return @{Id=$worker.Id;State='OOM killed';GraceUntil=0}
++    }
++    $labels=$worker.Config.Labels
++    if ($worker.Name -cne '/local-whispersubs-gpu-worker' -or $worker.Id -cnotmatch '^[a-f0-9]{64}$' -or
++        $worker.Image -cne 'sha256:65c532408f179bb9b4f7e226550c5a55e1bb05ff4409e138cf8c4aa381e63342' -or
++        $labels['com.docker.compose.project'] -cne 'whispersubs-worker' -or $labels['com.docker.compose.service'] -cne 'whisper-subs-worker' -or
++        $worker.NetworkSettings.Networks.Count -ne 1 -or -not $worker.NetworkSettings.Networks.Contains('awac-whisper-private') -or
++        $worker.HostConfig.PortBindings.Count -gt 0) { return @{State='Unverified identity'} }
++    $result=@{Id=$worker.Id;State='Unavailable';GraceUntil=0}
++    if ($worker.State.Status -cne 'exited' -or $worker.State.OOMKilled -ne $false -or $null -eq $intent) { return $result }
++    if ($intent.mode -ceq 'training' -and $intent.lease -ceq 'Held' -and $intent.whisper.closed -eq $true -and $intent.whisper.active -eq 0) {
++        $result.State='Intentionally stopped for AWAC training'
++        return $result
++    }
++    if ($intent.mode -cin @('maintenance','normal') -and $intent.lease -ceq 'None recorded' -and $previous.Id -ceq $worker.Id) {
++        if ($previous.State -ceq 'Intentionally stopped for AWAC training') { $result.GraceUntil=$now+120 }
++        elseif ($previous.State -ceq 'AWAC recovery grace') { $result.GraceUntil=[long]$previous.GraceUntil }
++        if ($now -lt $result.GraceUntil) { $result.State='AWAC recovery grace' }
++    }
++    return $result
++}
++
+ function Invoke-MemoryObservation {
+     if ($Mode -ne 'Run') { return }
+     $memoryPath=Join-Path $root 'memory-observation-v1.json'
+@@ -245,9 +309,37 @@
+             $changes+=@{Name=$name;Level=$result.Level;Entry=$entry;Text="$row | $($result.Level) | new limit encounters=$($entry.PendingMax), OOM kills=$($entry.PendingOom)"}
+         } elseif ($result.Level -notin @('Warning','Critical') -and -not $entry.WarnSince) { $entry.PendingMax=0 }
+     }
+-    foreach ($name in $targets) { if (-not $seen.ContainsKey($name)) { $missing+=$name } }
+-    $vm=Bounded "$env:SystemRoot\System32\wsl.exe" @('-d','docker-desktop','-u','root','--','cat','/proc/meminfo','/proc/pressure/memory') 5
+-    $vmText='Unavailable'; $vmOK=$false
++    $whisper='local-whispersubs-gpu-worker'
++    $script:WhisperHealth=$null
++    if (-not $seen.ContainsKey($whisper)) {
++        $worker=Docker @('inspect','--type','container',$whisper,'--format','{{json .}}') 5
++        if ($worker.OK) {
++            $rawWorker=$worker.Text | ConvertFrom-Json -AsHashtable
++            $intent=if ($rawWorker.State.Status -ceq 'exited' -and $rawWorker.State.OOMKilled -eq $false) { Get-AwacWhisperIntent }
++            $script:WhisperHealth=Get-AwacWhisperWorkerHealth $rawWorker $intent $memory.WhisperHealth $now
++        }
++        $memory.WhisperHealth=$script:WhisperHealth
++        if ($script:WhisperHealth.State -ceq 'OOM killed') {
++            $criticalActive+=$whisper
++            $active+=$whisper
++            Log 'MEMORY local-whispersubs-gpu-worker stopped with Docker OOMKilled=true'
++        }
++    } else {
++        $memory.WhisperHealth=$null
++        $memory.NotifiedWhisperOomId=$null
++    }
++    foreach ($name in $targets) {
++        if ($seen.ContainsKey($name)) { continue }
++        if ($name -ceq $whisper -and $script:WhisperHealth.State -cin @('Intentionally stopped for AWAC training','AWAC recovery grace','OOM killed')) { continue }
++        $missing+=$name
++    }
++    $vm=Bounded "$env:SystemRoot\System32\wsl.exe" @('-d','docker-desktop','-u','root','--','sh','-c','cat /proc/meminfo /proc/pressure/memory || exit; grep -E "^(pswpin|pswpout) " /proc/vmstat 2>/dev/null; sed -n "s/^full /io_full /p" /proc/pressure/io 2>/dev/null; cat /proc/sys/kernel/random/boot_id 2>/dev/null; exit 0') 5
++    $vmText='Unavailable'; $vmOK=$false; $ioFull=$null; $swapRate=$null
++    if ($vm.OK) {
++        if ($vm.Text -match '(?m)^io_full avg10=([0-9.]+)') { $ioFull=[double]::Parse($Matches[1],[Globalization.CultureInfo]::InvariantCulture) }
++        $paging=Get-VmPagingSample $vm.Text $memory.VmPaging $now
++        if ($null -ne $paging) { $memory.VmPaging=$paging.Sample; $swapRate=$paging.Rate }
++    }
+     if ($vm.OK -and $vm.Text -match '(?m)^MemTotal:\s+(\d+)') {
+         $total=[long]$Matches[1]; $available=$null; $swapTotal=$null; $swapFree=$null; $psi=$null
+         if ($vm.Text -match '(?m)^MemAvailable:\s+(\d+)') {$available=[long]$Matches[1]}
+@@ -278,7 +370,8 @@
+     $memory | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $temp -Encoding utf8
+     [IO.File]::Move($temp,$memoryPath,$true)
+     $requested=Test-Path -LiteralPath $request
+-    if ($changes.Count -gt 0 -or $requested -or $daily) {
++    $newWorkerOom=($script:WhisperHealth.State -ceq 'OOM killed' -and $memory.NotifiedWhisperOomId -cne $script:WhisperHealth.Id)
++    if ($changes.Count -gt 0 -or $requested -or $daily -or $newWorkerOom) {
+         $critical=($criticalActive.Count -gt 0 -or @($changes | Where-Object Level -EQ 'Critical').Count -gt 0)
+         $currentActive=@($active | Where-Object { -not $recovering.ContainsKey($_) })
+         $color=if ($critical) {15548997} elseif ($currentActive.Count -or $missing.Count -or -not $vmOK) {16763904} elseif ($recovering.Count) {3447003} else {5763719}
+@@ -291,6 +384,9 @@
+         } else { $fields+=@{name='WSL memory';value='Unavailable';inline=$false} }
+         $fields+=@{name='Monitoring coverage';value=('`{0}/{1}`' -f $rows.Count,$targets.Count);inline=$true}
+         $fields+=@{name='WSL full PSI (10s)';value=$(if ($vmOK) { ('`{0:N2}%`' -f $psi) } else { 'Unavailable' });inline=$true}
++        $fields+=@{name='WSL swap in/out';value=$(if ($null -ne $swapRate) { ('`{0:N1} / {1:N1} pages/s`' -f $swapRate.In,$swapRate.Out) } else { 'Unavailable' });inline=$true}
++        $fields+=@{name='WSL full I/O PSI (10s)';value=$(if ($null -ne $ioFull) { ('`{0:N2}%`' -f $ioFull) } else { 'Unavailable' });inline=$true}
++        if ($script:WhisperHealth.State) { $fields+=@{name='Whisper GPU worker';value=$script:WhisperHealth.State;inline=$false} }
+         $fields+=@{name='Incident status';value=('Active: `{0}` | Recovering: `{1}` | Critical: `{2}` | Missing probes: `{3}`' -f $currentActive.Count,$recovering.Count,$criticalActive.Count,$missing.Count);inline=$false}
+         if ($rows.Count -and ($requested -or $daily)) {
+         $displayRows=@(foreach ($item in ($rows | Sort-Object @{Expression='Percent';Descending=$true},@{Expression='Name';Descending=$false})) {
+@@ -333,6 +429,7 @@
+         $script:MemoryNotifySubmitted=$false
+         Notify 'Docker | Memory Health' $description $fields $color
+         if ($script:MemoryNotifySubmitted) {
++            if ($newWorkerOom) { $memory.NotifiedWhisperOomId=$script:WhisperHealth.Id }
+             foreach ($change in $changes) { $change.Entry.Level=$change.Level; $change.Entry.PendingOom=0; $change.Entry.PendingMax=0; $change.Entry.LastNotice=$now }
+             if ($daily -or $requested) { $memory.LastDailyNotice=$now }
+             $memory | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $temp -Encoding utf8
+@@ -710,13 +807,18 @@
+         if ($requestId -match '^[0-9a-f]{32}$') {
+             $dnsOK=$false
+             if ($tsReady) { $dnsOK=Test-DnsAnswer }
+-            $listing=Docker @('ps','-a','--format','{{.Names}}|{{.State}}|{{.Status}}') 15
++            $listing=Docker @('ps','-a','--no-trunc','--format','{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}') 15
+             $lines=@($listing.Text -split '\r?\n' | Where-Object { $_ -match '\|' })
+             $running=@($lines | Where-Object { $_ -match '\|running\|' }).Count
+             $unhealthy=@($lines | Where-Object { $_ -match '\(unhealthy\)' }).Count
+-            $healthy=($listing.OK -and $lines.Count -gt 0 -and $running -eq $lines.Count -and $unhealthy -eq 0 -and $tsReady -and $dnsOK -and $bad.Count -eq 0 -and $targetHealth.Count -gt 0 -and -not ($targetHealth.Values -contains $false) -and -not $paused)
++            $expectedStops=0
++            if ($listing.OK -and $script:WhisperHealth.Id -and $script:WhisperHealth.State -cin @('Intentionally stopped for AWAC training','AWAC recovery grace')) {
++                $workerPrefix=$script:WhisperHealth.Id+'|local-whispersubs-gpu-worker|exited|'
++                $expectedStops=@($lines | Where-Object { $_.StartsWith($workerPrefix,[StringComparison]::Ordinal) }).Count
++            }
++            $healthy=($listing.OK -and $lines.Count -gt 0 -and ($running+$expectedStops) -eq $lines.Count -and $unhealthy -eq 0 -and $tsReady -and $dnsOK -and $bad.Count -eq 0 -and $targetHealth.Count -gt 0 -and -not ($targetHealth.Values -contains $false) -and -not $paused)
+             $color=if ($healthy) {5763719} else {16763904}
+-            $summary=if ($listing.OK) { "$running/$($lines.Count) running | $unhealthy unhealthy | $($bad.Count) missing bindings" } else { 'Container listing unavailable' }
++            $summary=if ($listing.OK) { "$running/$($lines.Count) running | $expectedStops stopped as expected | $unhealthy unhealthy | $($bad.Count) missing bindings" } else { 'Container listing unavailable' }
+             $fields=@(
+                 @{name='Docker engine';value='`Available`';inline=$true},
+                 @{name='Tailscale';value= $(if ($tsReady) {'`Available`'} else {'`Unavailable`'});inline=$true},

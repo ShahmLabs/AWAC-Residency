@@ -1,0 +1,62 @@
+[
+  {
+    "path": "C:\\Program Files\\AWAC-Recovery-V6\\Watch-Controller.ps1",
+    "sha256": "AA9916F67A05DDBB99C981587832D059E3AB9DC6BA351E0A18D65EC10CDE83C3"
+  },
+  {
+    "path": "C:\\Program Files\\AWAC\\Start-AWACController.ps1",
+    "sha256": "AF713CBB69C7F358B94E499832214916D373A8374FD6A56FBD6C45D5AFC89038"
+  },
+  {
+    "path": "C:\\Program Files\\AWAC\\state\\residency_loader_r114.py",
+    "sha256": "2060A671BAB5C44481942AE2DB5E1C62F8FF0E3F6473D7F5E7D55BE63B472868"
+  },
+  {
+    "path": "C:\\Users\\LabUser\\AppData\\Local\\ShahmMaintenance\\OllamaAutoLoad\\AutoLoad.ps1",
+    "sha256": "AC76516B2C9AA563DF52F71FD8FB240FD12191C1EC0C299FCF5122E8CDE0221E"
+  },
+  {
+    "path": "C:\\Users\\LabUser\\AppData\\Local\\ShahmMaintenance\\OllamaAutoLoad\\Launch.vbs",
+    "sha256": "CC3F5BFBFA7FF6392B8305689E6BBBB89DDACDC481A781A5912FBCAAD57A69E7"
+  },
+  {
+    "path": "D:\\Docker\\Compose\\ollama-dynamic-router\\compose.yaml",
+    "sha256": "4D69D20ACCA714EAF5F91E67A55B948E5B2309B51A964E4BDAF305AAEEE8046A"
+  },
+  {
+    "path": "D:\\Docker\\Compose\\ollama-dynamic-router\\router.py",
+    "sha256": "451A9226CF6AE4AC328B3094ED48820FED659327BDC451CCA40296C2A5E3224E"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\AWAC-Docker-20261129-022252-666\\runtime\\gateway.py",
+    "sha256": "D85A5D41354D38A13F40B1450B6A320A114DC20B3DE5B473C6EDB4B5E06D8331"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\AWAC-Docker-20261129-022252-666\\runtime\\production_gateway.py",
+    "sha256": "386D0AC341BC9CF48772E193B89CEFF7FE9F7E03A08B8C289201CD3247649287"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\AWAC-MemoryObserver\\Observe-Memory.ps1",
+    "sha256": "D220EAE39886AFAD610F5C90155BC9C94D794A64C125BB159E3638C6843D6AAE"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\Ollama-4B-Guard\\Protect-Ollama-4B.ps1",
+    "sha256": "222B6E293BF0EE797518887D80BB94D843C86FF0C4739824C581428E80D4B49E"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\WUD-Custom-Updates\\Invoke-WUDManagedUpdates.ps1",
+    "sha256": "A3374A753D2E5AEA5CFA374F309EA8F4A30E755FA5C15AF5FCFB1D7036B76678"
+  },
+  {
+    "path": "D:\\Docker\\Maintenance\\WUD-Custom-Updates\\V19-Automatic\\Invoke-WUDV19Automatic.ps1",
+    "sha256": "8AB67148612FA8FD1D6C7261CAC796F6BBC0EC227B6C027A188BC91405E99C23"
+  },
+  {
+    "path": "D:\\Scripts\\Docker\\Ensure-DockerSharedNetwork.ps1",
+    "sha256": "31684CB0C71053B74E0373FE42CE12A3FC665BD48DC483DC7E2CAE1BE698D95F"
+  },
+  {
+    "path": "D:\\Scripts\\Docker\\Watch-DockerStartup.ps1",
+    "sha256": "EF4FD8867BE8F173B2A6393C8E89DD14A23FB7EAB8A90C3B45D0C3ACF95280CA"
+  }
+]

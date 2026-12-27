@@ -1,0 +1,491 @@
+--- a/native_chat.py
++++ b/native_chat.py
+@@ -7,7 +7,7 @@
+ 
+ 
+ MODEL_4B = 'qwen3.5:4b-q4_K_M'
+-MODEL_9B = 'defiant-fable:9b-q5_k_m'
++MODEL_RP = 'gemma4-uncensored:12b-q4_k_m'
+ RP_CONTEXT = 262144
+ # Controller-owned generation policy for the RP model. This is an upper
+ # generation budget, not a minimum number of tokens; EOS/stop may end sooner.
+@@ -23,7 +23,7 @@
+ 
+ 
+ def _apply_rp_request_policy(result, *, chat):
+-    """Keep the controller's upper bound and adapt system roles for Qwen."""
++    """Keep the controller's upper bound and adapt system roles for Gemma."""
+     limit = result.get('max_tokens')
+     if limit is None or (type(limit) is int and limit in (-1, -2)):
+         limit = RP_MAX_OUTPUT_TOKENS
+@@ -145,7 +145,7 @@
+               'stream': body.get('stream', True)}
+     if type(result['stream']) is not bool:
+         raise ValueError('Invalid chat stream setting')
+-    if model == MODEL_9B:
++    if model == MODEL_RP:
+         if context != RP_CONTEXT:
+             raise ValueError('RP requires the approved 256K context')
+         if any(row.get('images') for row in body['messages']):
+@@ -154,7 +154,7 @@
+         result['stream_options'] = {'include_usage': True}
+     _apply_ollama_options(result, body.get('options', {}))
+     thinking = body.get('think')
+-    if model == MODEL_9B and thinking is None:
++    if model == MODEL_RP and thinking is None:
+         thinking = False
+     if thinking is not None:
+         if type(thinking) is not bool:
+@@ -171,11 +171,11 @@
+         if not isinstance(body['tools'], list):
+             raise ValueError('Invalid chat tool definitions')
+         result['tools'] = body['tools']
+-    return _apply_rp_request_policy(result, chat=True) if model == MODEL_9B else result
++    return _apply_rp_request_policy(result, chat=True) if model == MODEL_RP else result
+ 
+ 
+ def openai_chat_to_native(body, model):
+-    if model == MODEL_9B and 'repetition_penalty' in body:
++    if model == MODEL_RP and 'repetition_penalty' in body:
+         # PocketRisu's custom provider uses the longer spelling.
+         if 'repeat_penalty' in body:
+             raise ValueError('Conflicting repetition penalties')
+@@ -189,7 +189,7 @@
+         raise ValueError('Unsupported OpenAI chat request')
+     result = dict(body)
+     result['stream'] = body.get('stream', False)
+-    if model == MODEL_9B:
++    if model == MODEL_RP:
+         result['chat_template_kwargs'] = {'enable_thinking': False}
+     messages = body.get('messages')
+     if type(result['stream']) is not bool or not isinstance(messages, list) or not messages:
+@@ -215,14 +215,14 @@
+                 raise ValueError('Invalid OpenAI chat content part')
+             if part.get('type') == 'text' and set(part) == {'type', 'text'} and isinstance(part['text'], str):
+                 continue
+-            if model == MODEL_9B:
++            if model == MODEL_RP:
+                 raise ValueError('The roleplay runner is text only')
+             image = part.get('image_url') if part.get('type') == 'image_url' else None
+             if not isinstance(image, dict) or set(image) != {'url'} or not isinstance(image['url'], str):
+                 raise ValueError('Invalid OpenAI image part')
+             if _image_part(image['url'].partition(',')[2])['image_url']['url'] != image['url']:
+                 raise ValueError('OpenAI images must be inline data URLs')
+-    return _apply_rp_request_policy(result, chat=True) if model == MODEL_9B else result
++    return _apply_rp_request_policy(result, chat=True) if model == MODEL_RP else result
+ 
+ 
+ def ollama_generate_to_native(body, model, context):
+@@ -261,7 +261,7 @@
+     result = dict(body, stream=body.get('stream', False))
+     if not isinstance(result.get('prompt'), str) or not result['prompt'] or type(result['stream']) is not bool:
+         raise ValueError('Invalid completion prompt or stream setting')
+-    return _apply_rp_request_policy(result, chat=False) if model == MODEL_9B else result
++    return _apply_rp_request_policy(result, chat=False) if model == MODEL_RP else result
+ 
+ 
+ def ollama_raw_to_native(body, model, context):
+--- a/residency_control.py
++++ b/residency_control.py
+@@ -2,15 +2,15 @@
+ import hmac
+ 
+ from gateway_control import Control
+-from native_chat import MODEL_4B, MODEL_9B
++from native_chat import MODEL_4B, MODEL_RP
+ 
+ 
+ MODEL_27B = 'DavidAU/Qwen3.8-27B-Turbo-Fable-Cold-Fusion:iq4_xs'
+ _PROFILES = {
+     'normal': {MODEL_4B: 'rtx-4b'},
+     'intel': {MODEL_4B: 'intel-4b'},
+-    'rp': {MODEL_9B: 'rtx-9b', MODEL_4B: 'rtx-4b-rp'},
+-    'rp-intel': {MODEL_9B: 'rtx-9b', MODEL_4B: 'intel-4b'},
++    'rp': {MODEL_RP: 'rtx-rp', MODEL_4B: 'rtx-4b-rp'},
++    'rp-intel': {MODEL_RP: 'rtx-rp', MODEL_4B: 'intel-4b'},
+     'large': {MODEL_27B: 'rtx-27b', MODEL_4B: 'intel-4b'},
+ }
+ _HANDOFFS = {('normal', 'intel'), ('intel', 'large'), ('large', 'intel'), ('intel', 'normal')}
+--- a/native_endpoint.py
++++ b/native_endpoint.py
+@@ -6,7 +6,7 @@
+ import re
+ import time
+ 
+-from native_chat import MODEL_4B, MODEL_9B, RP_CONTEXT
++from native_chat import MODEL_4B, MODEL_RP, RP_CONTEXT
+ from residency_control import MODEL_27B, profile_models
+ 
+ 
+@@ -48,7 +48,7 @@
+                     self._last_large_finish is not None and now - self._last_large_finish < 60)
+ 
+     def pending_context(self, model):
+-        if model == MODEL_9B and self.requests is not None:
++        if model == MODEL_RP and self.requests is not None:
+             current = self.snapshot() if self.snapshot is not None else None
+             if not current or current['profile'] not in ('rp', 'rp-intel'):
+                 return RP_CONTEXT
+@@ -74,19 +74,19 @@
+     def catalog(self):
+         if self.metadata is None:
+             raise RuntimeError('Native model catalog is unavailable')
+-        return {name: self.metadata[name] for name in (MODEL_4B, MODEL_27B, MODEL_9B)
++        return {name: self.metadata[name] for name in (MODEL_4B, MODEL_27B, MODEL_RP)
+                 if name in self.metadata}
+ 
+     def _verify_rp(self, backend):
+         """Require the committed pair and the original live process identities."""
+         current = self.snapshot() if self.snapshot is not None else None
+         if (not current or current['profile'] not in ('rp', 'rp-intel')
+-                or self.runners is None or backend != 'rtx-9b'):
++                or self.runners is None or backend != 'rtx-rp'):
+             raise LookupError('No committed RP pair')
+         roles = profile_models(current['profile'])
+         for name, role in roles.items():
+             proof = current['placements'].get(role)
+-            expected = RP_CONTEXT if name == MODEL_9B else 16384
++            expected = RP_CONTEXT if name == MODEL_RP else 16384
+             if (not proof or proof.get('model') != name or proof.get('ready') is not True
+                     or role not in self.endpoints or self.endpoints[role].context != expected
+                     or self.runners[role].resident_vram(proof) is None):
+@@ -101,7 +101,7 @@
+             if require_open and (self.control.gate.closed or not self.control.permits()):
+                 raise RuntimeError('Native admission closed while waiting for the model')
+             backend = self.control.backend(model)
+-            if model == MODEL_9B:
++            if model == MODEL_RP:
+                 self._verify_rp(backend)
+             if model == MODEL_27B and (self.large_requested is None or not self.large_requested()):
+                 raise LookupError('No active 27B lease')
+--- a/runner_profile.py
++++ b/runner_profile.py
+@@ -2,16 +2,16 @@
+ from pathlib import PureWindowsPath
+ import re
+ 
+-from native_chat import MODEL_4B
+-from residency_control import MODEL_9B, MODEL_27B
++from native_chat import MODEL_4B, RP_CONTEXT
++from residency_control import MODEL_RP, MODEL_27B
+ 
+ 
+ _MODELS = {'rtx-4b': MODEL_4B, 'intel-4b': MODEL_4B, 'rtx-4b-rp': MODEL_4B,
+-           'rtx-9b': MODEL_9B, 'rtx-27b': MODEL_27B}
++           'rtx-rp': MODEL_RP, 'rtx-27b': MODEL_27B}
+ CONTEXT_4B = {'rtx-4b': 32768, 'intel-4b': 16384}
+ CONTEXT_4B['rtx-4b-rp'] = CONTEXT_4B['rtx-4b'] // 2
+ KV_4B = {'rtx-4b': 'f16', 'intel-4b': 'q8_0', 'rtx-4b-rp': 'q8_0'}
+-CONTEXT_9B = 262144
++RP_ASSISTANT = 'mtp-gemma-4-12B-it-Q8_0.gguf'
+ 
+ 
+ def is_vulkan_device(device):
+@@ -33,9 +33,9 @@
+                      device='CUDA0', load_mode='mmap', microbatch=512, strict_weights=False,
+                      warmup=True, mtp=False, draft=0):
+     model = _MODELS[backend]
+-    rp = backend == 'rtx-9b'
++    rp = backend == 'rtx-rp'
+     if (type(draft) is not int or not 0 <= draft <= 4 or (draft and not rp)
+-            or (rp and (mtp is not bool(draft) or context != CONTEXT_9B or kv != 'q8_0'
++            or (rp and (mtp is not bool(draft) or context != RP_CONTEXT or kv != 'q8_0'
+                        or load_mode != 'dio' or microbatch != 128 or strict_weights is not True
+                        or warmup is not True))):
+         raise ValueError('Unapproved roleplay runner parameters')
+@@ -67,7 +67,7 @@
+         raise ValueError('Requested runner flags do not match an approved screening or 128K MTP profile')
+     if type(microbatch) is not int or (not rp and microbatch != 512 and (backend != 'rtx-27b' or microbatch not in (64, 128))):
+         raise ValueError('Unapproved native microbatch size')
+-    if strict_weights and backend not in ('rtx-27b', 'rtx-9b'):
++    if strict_weights and backend not in ('rtx-27b', 'rtx-rp'):
+         raise ValueError('Strict weight placement requires an approved CUDA profile')
+     cache = '256' if rp or (backend == 'rtx-27b' and context == 131072) else '2048'
+     args = [
+@@ -90,7 +90,9 @@
+     if mtp:
+         args.extend(('--spec-draft-n-max', str(draft) if rp else '4', '--spec-draft-backend-sampling'))
+         if rp:
+-            args.extend(('--spec-draft-type-k', 'q8_0', '--spec-draft-type-v', 'q8_0'))
++            args.extend(('--spec-draft-model', str(PureWindowsPath(weights).with_name(RP_ASSISTANT)),
++                         '--spec-draft-override-tensor', r'^token_embd\.weight$=CUDA0',
++                         '--spec-draft-type-k', 'q8_0', '--spec-draft-type-v', 'q8_0'))
+     if production_mtp:
+         args.extend(('--spec-draft-type-k', 'f16', '--spec-draft-type-v', 'f16'))
+     if load_mode == 'dio':
+--- a/native_runner.py
++++ b/native_runner.py
+@@ -17,8 +17,8 @@
+ 
+ from native_endpoint import NativeEndpoint
+ from native_job import Job
+-from residency_control import MODEL_9B
+-from runner_profile import CONTEXT_9B, is_vulkan_device, runner_arguments, select_native_device, verify_screening_profile
++from residency_control import MODEL_RP
++from runner_profile import RP_CONTEXT, is_vulkan_device, runner_arguments, select_native_device, verify_screening_profile
+ 
+ 
+ # Bounded additional WDDM shared-memory accounting for the strict text-only RP runner.
+@@ -105,7 +105,7 @@
+                                        str(Path(os.environ['SystemRoot']) / 'System32'))),
+                    GGML_BACKEND_PATH=str(self.dll),
+                    CUDA_VISIBLE_DEVICES='-1' if backend == 'intel-4b' else '0')
+-        if backend in ('rtx-27b', 'rtx-9b'):
++        if backend in ('rtx-27b', 'rtx-rp'):
+             cache = self.state_dir / ('cuda-cache-' + backend[4:] + ('-mtp' if production_mtp else ''))
+             cache.mkdir(exist_ok=True)
+             env.update(CUDA_CACHE_PATH=str(cache), CUDA_CACHE_MAXSIZE='1073741824')
+@@ -129,11 +129,11 @@
+               draft=0, verify_weights=None):
+         if self.job is not None:
+             raise RuntimeError('Native runner already owns a process')
+-        if backend in ('rtx-9b', 'rtx-4b-rp'):
++        if backend in ('rtx-rp', 'rtx-4b-rp'):
+             if check is None:
+                 raise RuntimeError('Missing roleplay admission probe')
+             check()
+-        if backend == 'rtx-9b':
++        if backend == 'rtx-rp':
+             if (warmup is not True or not callable(verify_weights)
+                     or Path(weights) != verify_weights(draft)):
+                 raise RuntimeError('Roleplay GGUF does not match the selected profile')
+@@ -172,7 +172,7 @@
+                         pass
+                     time.sleep(.5)
+                 else:
+-                    if backend in ('rtx-9b', 'rtx-4b-rp') and process.poll() is not None:
++                    if backend in ('rtx-rp', 'rtx-4b-rp') and process.poll() is not None:
+                         if re.search(r'cuda(?:Malloc| error:)[^\n]*out of memory|cudaErrorMemoryAllocation',
+                                      log.read_text(encoding='utf-8', errors='replace'), re.I):
+                             raise MemoryError('CUDA reported insufficient VRAM during roleplay startup')
+@@ -183,7 +183,7 @@
+                     raise RuntimeError('Native runner accepted an unauthenticated request')
+                 if self._http(endpoint, '/completion', probe, timeout=15) != 200:
+                     raise RuntimeError('Native runner rejected authenticated health probe')
+-                if backend in ('rtx-9b', 'rtx-4b-rp'):
++                if backend in ('rtx-rp', 'rtx-4b-rp'):
+                     check()
+             identity = {'pid':process.pid, 'created_utc':created, 'executable':str(self.executable),
+                         'sha256':self.sha256, 'model':model, 'device':device}
+@@ -231,7 +231,7 @@
+             indent=2),encoding='utf-8')
+         _verify_placement(identity['device'], text, rows, nvidia_pid, luid,
+                           no_host=load_mode == 'dio', strict_weights=strict_weights,
+-                          production_mtp=mtp and strict_weights, text_only=identity['model'] == MODEL_9B)
++                          production_mtp=mtp and strict_weights, text_only=identity['model'] == MODEL_RP)
+         if not re.search(rf'\bn_ctx_slot\s*=\s*{endpoint.context}\b', text):
+             raise RuntimeError('Native runner context differs from the approved profile')
+         if not re.search(rf'\bn_ubatch\s*=\s*{microbatch}\b', text):
+@@ -284,7 +284,7 @@
+         if (device != 'CUDA0' or not strict_weights or not no_host
+                 or re.search(r'mtmd_subcontext: using ', text)):
+             raise RuntimeError('Unexpected GPU or projector configuration for text-only RP')
+-        target = text.partition('creating MTP draft context against the target model')[0]
++        target = text.partition('loading draft model')[0]
+         if not re.search(r'\bK \(q8_0\):[^\n]+\bV \(q8_0\):', target):
+             raise RuntimeError('Roleplay target cache is unverified')
+     elif not re.search(rf'mtmd_subcontext: using {re.escape(projector_device)} backend\b', text):
+@@ -309,11 +309,20 @@
+     labels = set()
+     draft_compute = {}
+     draft = ''
+-    if production_mtp:
++    if production_mtp and text_only:
++        # Gemma's separate assistant shares the target KV instead of allocating a second cache.
++        startup, ready, _ = text.partition('server_run_i: model loaded')
++        text, creation, draft = startup.partition('loading draft model')
++        if not (ready and creation and 'gemma4-assistant.attention.shared_kv_layers' in draft
++                and re.search(r'\bn_ctx\s*=\s*' + str(RP_CONTEXT) + r'\b', draft)
++                and re.search(r'\bCUDA0\s+model buffer size\b', draft)
++                and len(re.findall(r'sharing with layer \d+', draft)) >= 4):
++            raise RuntimeError('Gemma assistant placement or shared KV is unverified')
++    elif production_mtp:
+         startup, ready, _ = text.partition('server_run_i: model loaded')
+         text, creation, draft = startup.partition('creating MTP draft context against the target model')
+-        draft_context = CONTEXT_9B if text_only else 131072
+-        draft_kv = 'q8_0' if text_only else 'f16'
++        draft_context = 131072
++        draft_kv = 'f16'
+         if not (ready and creation
+                 and re.search(rf'\bK \({draft_kv}\):[^\n]+\bV \({draft_kv}\):', draft)
+                 and re.search(rf'\bn_ctx\s*=\s*{draft_context}\b', draft)
+@@ -343,10 +352,10 @@
+             (cuda if owner == 'CUDA0' else host).append(float(size))
+     for owner, size in draft_compute.items():
+         (cuda if owner == 'CUDA0' else host).append(size)
+-    needed = {('CUDA0',kind) for kind in ('model','KV','RS','compute')}
++    needed = {('CUDA0',kind) for kind in ('model','KV','compute')}
+     needed.add(('CUDA_Host','output'))
+     if not text_only:
+-        needed.update({('CUDA_Host','compute'),('CPU','compute')})
++        needed.update({('CUDA0','RS'),('CUDA_Host','compute'),('CPU','compute')})
+     if no_host and not strict_weights and (('CPU','model') not in labels or ('CUDA_Host','model') in labels):
+         raise RuntimeError('27B model pages still use a pinned CUDA host buffer or lack CPU buffer evidence')
+     if not needed <= labels or (not strict_weights and not {('CPU','model'),('CPU_Mapped','model')} & labels):
+--- a/residency_requests.py
++++ b/residency_requests.py
+@@ -1,4 +1,5 @@
+ """One request queue for on-demand and operator-controlled residency."""
++from native_chat import RP_CONTEXT
+ import logging
+ import threading
+ import time
+@@ -66,7 +67,7 @@
+             if busy or self.target != 'normal' or self.state != 'unloaded' or self.allowed() is not True:
+                 raise RuntimeError('Return to normal before loading RP')
+             self.draft = draft or 0
+-            return self._queue_locked(True, 262144, profile='rp')
++            return self._queue_locked(True, RP_CONTEXT, profile='rp')
+ 
+     def rp_event(self, event):
+         with self.lock:
+@@ -75,7 +76,7 @@
+                 return None
+             if event == 'vram':
+                 self.blocker = 'Switching 4B to Intel for VRAM headroom'
+-                return self._queue_locked(True, 262144, profile='rp-intel')
++                return self._queue_locked(True, RP_CONTEXT, profile='rp-intel')
+             self.blocker = event
+             return self._queue_locked(False, None, keep_blocker=True)
+ 
+@@ -113,7 +114,7 @@
+         if not keep_blocker:
+             self.blocker = None
+         if profile in ('rp', 'rp-intel'):
+-            self.context = 262144
++            self.context = RP_CONTEXT
+         elif load and self.configure_context is not None:
+             self.context = self.configure_context(context)
+         self.target = 'normal' if not load else 'rp' if profile else 'large'
+--- a/gateway.py
++++ b/gateway.py
+@@ -7,7 +7,7 @@
+ import time
+ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+ from urllib.parse import urlsplit
+-from native_chat import (MODEL_9B, generate_response, native_chat_response, native_chat_stream,
++from native_chat import (MODEL_RP, generate_response, native_chat_response, native_chat_stream,
+                          native_openai_stream, native_raw_response, native_raw_stream,
+                          ollama_chat_to_native, ollama_generate_to_native, ollama_raw_to_native,
+                          openai_chat_to_native, openai_completion_to_native)
+@@ -108,7 +108,7 @@
+             if 'context_length' in details:
+                 info[family + '.context_length'] = details['context_length']
+             return self.reply_json(200, {'details': details, 'model_info': info,
+-                                         'capabilities': ['completion'] if model == MODEL_9B
++                                         'capabilities': ['completion'] if model == MODEL_RP
+                                          else ['completion', 'vision', 'tools']})
+         if body:
+             return self.error_json(400, 'INVALID_BODY', 'Model listing does not accept a body')
+@@ -201,7 +201,7 @@
+                             return self.error_json(503, 'MODEL_NOT_RESIDENT', 'Native model is not ready')
+                         if waiting is not None:
+                             try:
+-                                if model == MODEL_9B:
++                                if model == MODEL_RP:
+                                     # RP changes both runners and drains this gate. Never
+                                     # make the transition wait on its own requesting slot.
+                                     admission.close()
+--- a/production_native_factory.py
++++ b/production_native_factory.py
+@@ -10,8 +10,8 @@
+ 
+ from native_chat import MODEL_4B
+ from native_runner import NativeRunner
+-from runner_profile import CONTEXT_4B, KV_4B, CONTEXT_9B
+-from residency_control import MODEL_9B, MODEL_27B
++from runner_profile import CONTEXT_4B, KV_4B, RP_CONTEXT, RP_ASSISTANT
++from residency_control import MODEL_RP, MODEL_27B
+ from residency_inputs import model_files, protect_inputs, safe_relative, verify_input
+ from residency_journal import ResidencyJournal
+ from residency_runtime import NativeResidencyRuntime, RP_RAM_PERCENT, percent_mib, wait_rp_ram
+@@ -23,46 +23,48 @@
+ PROJECTOR_27B_SHA256 = 'B0D8D89E9C9C90E0FB8CA74742D9D9BD7CC0F966A29B6F8C14227000EA6BD89E'
+ VRAM_RESERVE_MIB = 1024
+ RP_VRAM_RESERVE_MIB = 2048
+-RP_PORTS = {'rtx-9b': 11441, 'rtx-4b-rp': 11442}
+-RP_FOLDER = Path(r'D:\AI\Models\Defiant-Fable-9B')
+-RP_WEIGHTS = {
+-    False: (RP_FOLDER / 'Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-Q5_K_M.gguf',
+-            '3138B1069D7A798460EBA9CEDF7B865F4DBF285B43117D9DB549D124797CEBBF', 7667854624),
+-    True: (RP_FOLDER / 'Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q5_K_M.gguf',
+-           'A78B01D87E54C85191B7D139F229C5CDB5E9C9AF08D832ACCD14B3B5FD1C3F6D', 7842429152),
+-}
++RP_PORTS = {'rtx-rp': 11441, 'rtx-4b-rp': 11442}
++RP_FOLDER = Path(r'D:\AI\Models\Gemma4-12B')
++RP_WEIGHT = (RP_FOLDER / 'Gemma4-12B-QAT-Uncensored-HauhauCS-Balanced-Q4_K_M.gguf',
++             '59656D7494D6376CA97E9E20B64EA2E16CD97F12EC6D47BFCCBA91CB785B5134', 7381381760)
++RP_DRAFT = (RP_FOLDER / RP_ASSISTANT,
++            'F58DFF98ECF17079C364B1205954BA85763A00AD076C5595040DB0A828EAEC1B', 465127936)
+ 
+ 
+ def rp_weight(draft):
+     if type(draft) is not int or not 0 <= draft <= 4:
+         raise ValueError('Invalid roleplay draft count')
+-    return RP_WEIGHTS[bool(draft)]
++    return RP_WEIGHT
+ 
+ 
+ def make_rp_verifier(api, held):
+-    """Pin each GGUF on first use. Keep verified handles for this controller lifetime."""
++    """Pin the target and optional Gemma assistant on first use. Keep verified handles for this controller lifetime."""
+     verified = set()
+ 
+-    def verify(draft):
+-        path, digest, size = rp_weight(draft)
++    def pin(path, digest, size):
+         if path not in verified:
+             with ExitStack() as staged:
+                 verify_input(path, digest, protect_inputs(api, staged), size)
+                 held.enter_context(staged.pop_all())
+             verified.add(path)
+-        return path
++
++    def verify(draft):
++        pin(*rp_weight(draft))
++        if draft:
++            pin(*RP_DRAFT)
++        return RP_WEIGHT[0]
+     return verify
+ 
+ 
+ def rp_profile(draft, check, verify):
+     path, digest, size = rp_weight(draft)
+-    settings = dict(weights=str(path), projector=None, port=RP_PORTS['rtx-9b'], context=CONTEXT_9B,
++    settings = dict(weights=str(path), projector=None, port=RP_PORTS['rtx-rp'], context=RP_CONTEXT,
+                     kv='q8_0', load_mode='dio', microbatch=128, warmup=True, strict_weights=True,
+                     mtp=bool(draft), draft=draft, check=check, verify_weights=verify)
+-    metadata = dict(name=MODEL_9B, model=MODEL_9B, size=size, digest=digest.lower(),
+-                    details=dict(parent_model='', format='gguf', family='qwen35', families=['qwen35'],
+-                                 parameter_size='9B', quantization_level='Q5_K_M',
+-                                 context_length=CONTEXT_9B, runner='llamacpp'))
++    metadata = dict(name=MODEL_RP, model=MODEL_RP, size=size, digest=digest.lower(),
++                    details=dict(parent_model='', format='gguf', family='gemma4', families=['gemma4'],
++                                 parameter_size='12B', quantization_level='Q4_K_M',
++                                 context_length=RP_CONTEXT, runner='llamacpp'))
+     return settings, metadata
+ 
+ 
+@@ -240,7 +242,7 @@
+                                           pins[dll], private) for name, dll in drivers.items()}
+             settings = {}
+             for backend, port in ports.items():
+-                if backend == 'rtx-9b':
++                if backend == 'rtx-rp':
+                     continue
+                 large = backend == 'rtx-27b'
+                 load_mode = 'dio' if large or backend == 'intel-4b' else 'mmap'
+@@ -255,10 +257,10 @@
+ 
+             def configure_rp(draft=0):
+                 config, metadata = rp_profile(draft, check_rp, verify_rp)
+-                if runners['rtx-9b'].job is not None and settings['rtx-9b']['draft'] != draft:
++                if runners['rtx-rp'].job is not None and settings['rtx-rp']['draft'] != draft:
+                     raise RuntimeError('Unload the active roleplay runner before changing the draft count')
+-                settings['rtx-9b'] = config
+-                spec['metadata'][MODEL_9B] = metadata
++                settings['rtx-rp'] = config
++                spec['metadata'][MODEL_RP] = metadata
+ 
+             configure_rp()
+ 
