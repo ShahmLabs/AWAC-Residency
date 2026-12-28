@@ -19,3 +19,5 @@ target/
 /open-webui-compaction/context_compaction.py
 /residency/open-webui-compaction/middleware.py
 /residency/open-webui-compaction/context_compaction.py
+/residency/local/
+/runtime/

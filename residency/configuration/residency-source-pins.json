@@ -12,11 +12,11 @@
     "sha256": "2060A671BAB5C44481942AE2DB5E1C62F8FF0E3F6473D7F5E7D55BE63B472868"
   },
   {
-    "path": "C:\\Users\\LabUser\\AppData\\Local\\ShahmMaintenance\\OllamaAutoLoad\\AutoLoad.ps1",
+    "path": "%LOCALAPPDATA%\\ShahmMaintenance\\OllamaAutoLoad\\AutoLoad.ps1",
     "sha256": "AC76516B2C9AA563DF52F71FD8FB240FD12191C1EC0C299FCF5122E8CDE0221E"
   },
   {
-    "path": "C:\\Users\\LabUser\\AppData\\Local\\ShahmMaintenance\\OllamaAutoLoad\\Launch.vbs",
+    "path": "%LOCALAPPDATA%\\ShahmMaintenance\\OllamaAutoLoad\\Launch.vbs",
     "sha256": "CC3F5BFBFA7FF6392B8305689E6BBBB89DDACDC481A781A5912FBCAAD57A69E7"
   },
   {

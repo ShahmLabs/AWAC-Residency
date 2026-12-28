@@ -1,5 +1,6 @@
 """Fail closed on legacy residency authorities. No task or service changes."""
 import json
+import os
 from pathlib import Path
 EXPECTED={('\\','Custom - Ollama - 4B Residency Guard'),('\\Custom\\Ollama AutoLoad Model\\','NextCloud')}
 def evaluate(rows, processes, router_running):
@@ -22,7 +23,7 @@ def verify(m,sha,full=False,*,verified_launcher_sha256=None):
     if full:
         pins=json.loads(Path(__file__).with_name('residency-source-pins.json').read_text());
         for row in pins:
-            path=Path(row['path'])
+            path=Path(os.path.expandvars(row['path']))
             expected = (verified_launcher_sha256 if verified_launcher_sha256 is not None
                         and path == m.root/'Start-AWACController.ps1' else row['sha256'])
             if not path.is_file() or sha(path).lower()!=expected.lower():raise RuntimeError('Reviewed source fingerprint changed: '+str(path))

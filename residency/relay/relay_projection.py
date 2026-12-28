@@ -1,5 +1,6 @@
 """Verify the installed Docker relay or its exact rollback projection."""
 import argparse
+import os
 import hashlib
 import json
 from pathlib import Path
@@ -8,9 +9,10 @@ import subprocess
 from residency_inputs import safe_relative
 
 
-COMPOSE = Path(r'D:\Docker\Compose\ollama')
-STAGE = Path(r'D:\Docker\Maintenance\AWAC-Native-Relay-20261206')
-ORIGINAL = Path(r'D:\Docker\Maintenance\AWAC-Docker-20261129-022252-666')
+DOCKER_ROOT = Path(os.environ.get('AWAC_DOCKER_ROOT', 'D:/Docker'))
+COMPOSE = DOCKER_ROOT / 'Compose/ollama'
+STAGE = DOCKER_ROOT / 'Maintenance/AWAC-Native-Relay-20261206'
+ORIGINAL = DOCKER_ROOT / 'Maintenance/AWAC-Docker-20261129-022252-666'
 BASE_FILES = tuple(COMPOSE / name for name in ('compose.yaml', 'compose.stability.yaml'))
 OVERRIDE = STAGE / 'compose.native-relay.yaml'
 PROTECTED_STAGE = Path(r'C:\Program Files\AWAC\state\native-residency')
