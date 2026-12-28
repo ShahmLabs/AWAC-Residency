@@ -20,6 +20,8 @@ def task_set(name,enable):
     require(task(name)['enabled'] is enable,'Task enabled drift: '+name)
 def rows(p,q):
     with closing(sqlite3.connect(p.resolve().as_uri()+'?mode=ro',uri=True,timeout=3)) as db:return db.execute(q).fetchall()
+expected_image_receipt = None
+
 def coord():
     s=json.loads(rows(state/'controller.db','SELECT data FROM coordination WHERE id=1')[0][0]);require(s['mode']=='maintenance' and s['target'] is None,'Not committed Maintenance')
     for t in ('ownership','lease_intent'):require(not rows(state/'controller.db','SELECT 1 FROM '+t+' LIMIT 1'),t+' exists')
@@ -28,7 +30,8 @@ def coord():
     require(not (state/'backend-rollback-requested.json').exists(),'Rollback fence exists')
     require(not (state/'ai-availability-r11.json').exists(),'AI availability transaction exists')
     require(json.loads((state/'backend-transaction.json').read_text(encoding='utf-8-sig'))['phase']=='Deployed','Backend not deployed')
-    require(not (state/'image-state.json').exists(),'Image receipt changed')
+    receipt = state/'image-state.json'
+    require((sha(receipt) if receipt.exists() else None) == expected_image_receipt, 'Image receipt changed')
     p=state/'wud-reservations.db'
     if p.exists() and rows(p,"SELECT name FROM sqlite_master WHERE type='table' AND name='image_baseline'"):require(not rows(p,'SELECT 1 FROM image_baseline LIMIT 1'),'Image baseline changed')
 def source(e):return package/e['name'] if e in overlay else package/'candidate'/e['name']
