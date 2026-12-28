@@ -17,3 +17,5 @@ obj/
 target/
 /open-webui-compaction/middleware.py
 /open-webui-compaction/context_compaction.py
+/residency/open-webui-compaction/middleware.py
+/residency/open-webui-compaction/context_compaction.py

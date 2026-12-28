@@ -11,7 +11,7 @@ from activate_native_fenced import API
 
 class ControllerWudLockTests(unittest.TestCase):
     def test_residency_worker_uses_the_bounded_sharing_wait(self):
-        source = Path(__file__).with_name('production_host_release_candidate.py').read_bytes()
+        source = Path(__file__).resolve().parents[1].joinpath('production_host_release_candidate.py').read_bytes()
         revised = activation.project_residency_wud_wait(source)
         tree = ast.parse(revised)
         scope = next(node for node in ast.walk(tree)
@@ -21,7 +21,7 @@ class ControllerWudLockTests(unittest.TestCase):
         self.assertEqual([(kw.arg, ast.literal_eval(kw.value)) for kw in call.keywords], [('timeout', 15)])
 
     def test_residency_controller_gives_both_gateways_time_to_drain(self):
-        source = Path(__file__).with_name('production_host_release_candidate.py').read_bytes()
+        source = Path(__file__).resolve().parents[1].joinpath('production_host_release_candidate.py').read_bytes()
         revised = activation.project_residency_wud_wait(source)
         tree = ast.parse(revised)
         drain = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == 'drain')
@@ -44,7 +44,7 @@ class ControllerWudLockTests(unittest.TestCase):
         self.assertEqual(seen, [('public', 45), ('native', 45)])
 
     def test_bounded_acquisition_waits_for_real_windows_sharing_conflict(self):
-        source = Path(__file__).with_name('production_host_release_candidate.py')
+        source = Path(__file__).resolve().parents[1].joinpath('production_host_release_candidate.py')
         tree = ast.parse(source.read_bytes())
         lock_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'WudLock')
         with tempfile.TemporaryDirectory() as directory:
