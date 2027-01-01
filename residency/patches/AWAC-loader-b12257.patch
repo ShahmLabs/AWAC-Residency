@@ -1,0 +1,141 @@
+diff --git a/src/llama-mmap.cpp b/src/llama-mmap.cpp
+index 9688a7e..3f06287 100644
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -5,6 +5,8 @@
+ #include "ggml.h"
+
+ #include <cstring>
++#include <chrono>
++#include <thread>
+ #include <climits>
+ #include <cstdlib>
+ #include <stdexcept>
+@@ -211,6 +213,22 @@ struct llama_file::impl {
+         }
+     }
+
++    // Direct and buffered reads must retain sector alignment. Account across
++    // calls, since the async uploader may submit many small aligned reads.
++    size_t read_bytes = 0;
++    std::chrono::steady_clock::time_point read_start = {};
++    void pace(size_t bytes) {
++        using clock = std::chrono::steady_clock;
++        if (read_bytes >= 8 * 1024 * 1024) {
++            std::this_thread::sleep_until(read_start + std::chrono::nanoseconds(read_bytes * 6'000'000 / (8 * 1024 * 1024)));
++            read_bytes = 0;
++        }
++        if (!read_bytes) {
++            read_start = clock::now();
++        }
++        read_bytes += bytes;
++    }
++
+     void read_raw_unsafe(void * ptr, size_t len) {
+         if (len == 0) {
+             return;
+@@ -225,8 +243,9 @@ struct llama_file::impl {
+             const size_t read_size = std::min(len, size - read_offset);
+             size_t bytes_read = 0;
+             while (bytes_read < read_size) {
+-                const DWORD to_read = (DWORD) std::min<size_t>(read_size - bytes_read, MAXDWORD);
++                const DWORD to_read = (DWORD) std::min<size_t>(read_size - bytes_read, 8 * 1024 * 1024);
+                 DWORD chunk_read = 0;
++                pace(to_read);
+                 BOOL result = ReadFile(fp_win32, reinterpret_cast<char *>(ptr) + bytes_read,
+                                        to_read, &chunk_read, NULL);
+                 if (!result) {
+@@ -255,10 +274,11 @@ struct llama_file::impl {
+         }
+
+         size_t bytes_read = 0;
+-        const size_t max_read_size = (size_t) MAXDWORD & ~(alignment - 1);
++        const size_t max_read_size = (size_t) (8 * 1024 * 1024) & ~(alignment - 1);
+         while (error == ERROR_SUCCESS && bytes_read < len) {
+             const DWORD to_read = (DWORD) std::min(len - bytes_read, max_read_size);
+             DWORD chunk_read = 0;
++            pace(to_read);
+             BOOL result = ReadFile(fp_win32_direct, reinterpret_cast<char *>(ptr) + bytes_read,
+                                    to_read, &chunk_read, NULL);
+             if (!result) {
+@@ -838,31 +858,10 @@ struct llama_mmap::impl {
+             throw std::runtime_error(format("MapViewOfFile failed: %s", llama_format_win_err(error).c_str()));
+         }
+
+-        if (prefetch > 0) {
+-#if _WIN32_WINNT >= 0x602
+-            BOOL (WINAPI *pPrefetchVirtualMemory) (HANDLE, ULONG_PTR, PWIN32_MEMORY_RANGE_ENTRY, ULONG);
+-            HMODULE hKernel32 = GetModuleHandleW(L"kernel32.dll");
+-
+-            pPrefetchVirtualMemory = (decltype(pPrefetchVirtualMemory))(void *) GetProcAddress(hKernel32, "PrefetchVirtualMemory");
+-
+-            if (pPrefetchVirtualMemory) {
+-                std::vector<WIN32_MEMORY_RANGE_ENTRY> entries;
+-                for (const auto & range : ranges_complement(lazy_ranges, std::min(size, prefetch))) {
+-                    WIN32_MEMORY_RANGE_ENTRY entry;
+-                    entry.VirtualAddress = (char *) addr + range.first;
+-                    entry.NumberOfBytes  = (SIZE_T) (range.second - range.first);
+-                    entries.push_back(entry);
+-                }
+-                if (!entries.empty() &&
+-                        !pPrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) entries.size(), entries.data(), 0)) {
+-                    LLAMA_LOG_WARN("warning: PrefetchVirtualMemory failed: %s\n",
+-                            llama_format_win_err(GetLastError()).c_str());
+-                }
+-            }
+-#else
+-            LLAMA_LOG_DEBUG("skipping PrefetchVirtualMemory because _WIN32_WINNT < 0x602\n");
+-#endif
+-        }
++        // AWAC faults mapped weights in bounded batches at tensor upload.
++        (void) prefetch;
++        (void) lazy_ranges;
++
+     }
+
+     void unmap_fragment(size_t first, size_t last) {
+diff --git a/src/llama-model-loader.cpp b/src/llama-model-loader.cpp
+index 2cbee61..77b19e2 100644
+--- a/src/llama-model-loader.cpp
++++ b/src/llama-model-loader.cpp
+@@ -12,6 +12,8 @@
+ #include <cstdint>
+ #include <cstring>
+ #include <future>
++#include <chrono>
++#include <thread>
+ #include <regex>
+ #include <unordered_set>
+
+@@ -1776,6 +1778,11 @@ bool llama_model_loader::load_all_data(
+     }
+
+     // staging buffer for non-host buffers without async uploads, reused because a fresh allocation per tensor page faults on every load
++    // AWAC: share one 8 MiB upload window across tensors. No idle credit.
++    using load_clock = std::chrono::steady_clock;
++    constexpr size_t window = 8 * MiB;
++    size_t remaining = window;
++    auto started = load_clock::now();
+     std::vector<no_init<uint8_t>> read_buf;
+     for (struct ggml_tensor * cur : tensors) {
+         const auto * weight = get_weight(ggml_get_name(cur));
+@@ -1828,7 +1835,18 @@ bool llama_model_loader::load_all_data(
+                 mmap_used.first  = std::min(mmap_used.first,  weight->offs);
+                 mmap_used.second = std::max(mmap_used.second, weight->offs + n_size);
+             } else {
+-                ggml_backend_tensor_set(cur, data, 0, n_size);
++                // Fault only the mapped range being copied. Leave lazy CPU mappings untouched.
++                for (size_t off = 0; off < n_size;) {
++                    if (remaining == 0) {
++                        std::this_thread::sleep_until(started + std::chrono::milliseconds(6));
++                        started = load_clock::now();
++                        remaining = window;
++                    }
++                    const size_t count = std::min(remaining, n_size - off);
++                    ggml_backend_tensor_set(cur, data + off, off, count);
++                    remaining -= count;
++                    off += count;
++                }
+             }
+         } else {
+             const auto & file = files.at(weight->idx);
