@@ -1,0 +1,64 @@
+--- a/state/native-residency/code-direct-27b-v1/native_runner.py
++++ b/state/native-residency/code-direct-27b-v1/native_runner.py
+@@ -263,7 +263,7 @@
+                         raise WorkerExited('Worker exited during startup')
+                     raise StartupTimeout('Worker health deadline expired')
+                 self._verify_listener(port, process.pid)
+-                if backend == 'rtx-27b' and (context == 131072 or qwen4):
++                if backend == 'rtx-27b' and mtp and (strict_weights or qwen4):
+                     _lower_gpu_priority(process)
+                 probe = {'prompt': 'health', 'n_predict': 0}
+                 if self._http(endpoint, '/completion', probe, authenticated=False) not in (401,403):
+--- a/state/native-residency/code-direct-27b-v1/production_native_factory.py
++++ b/state/native-residency/code-direct-27b-v1/production_native_factory.py
+@@ -284,7 +284,7 @@
+                 load_mode = 'mmap' if backend in ('rtx-4b', 'rtx-4b-rp') else 'dio'
+                 settings[backend] = dict(files[MODEL_27B if large else MODEL_4B], port=port,
+                                          context=131072 if large else CONTEXT_4B[backend],
+-                                         kv='q4_0' if large else KV_4B[backend],
++                                         kv='q8_0' if large else KV_4B[backend], mtp=large,
+                                          load_mode=load_mode, microbatch=64 if large else 512,
+                                          verify_catalog=verify_catalog, strict_weights=large, warmup=True if large else None,
+                                          check=rp_runner_check if backend == 'rtx-4b-rp' else runner_check)
+--- a/state/native-residency/code-direct-27b-v1/residency_runtime.py
++++ b/state/native-residency/code-direct-27b-v1/residency_runtime.py
+@@ -259,8 +259,6 @@
+         self.journal.large_context = 131072 if qwen4 else context
+         self.runners['rtx-4b-small'].large_context = self.journal.large_context
+         self.settings['rtx-27b']['microbatch'] = 64
+-        self.settings['rtx-27b']['kv'] = 'q8_0' if context == 131072 and not qwen4 else 'q4_0'
+-        self.settings['rtx-27b']['mtp'] = qwen4 or context == 131072
+         self.endpoints.large_context = context
+         return context
+
+--- a/state/native-residency/code-direct-27b-v1/runner_profile.py
++++ b/state/native-residency/code-direct-27b-v1/runner_profile.py
+@@ -64,10 +64,10 @@
+             or (load_mode == 'none' and backend != 'rtx-27b')
+             or (load_mode == 'dio' and backend == 'rtx-4b-rp')):
+         raise ValueError('Unapproved native load mode')
+-    production_mtp = (mtp and backend == 'rtx-27b' and context == 131072 and kv == 'q8_0'
++    production_mtp = (mtp and backend == 'rtx-27b' and context in (65536, 131072) and kv == 'q8_0'
+                       and load_mode == 'dio' and microbatch == 64 and strict_weights and warmup)
+     if qwen4:
+-        if not (mtp and backend == 'rtx-27b' and context in (65536, 131072) and kv == 'q4_0' and load_mode == 'mmap'
++        if not (mtp and backend == 'rtx-27b' and context in (65536, 131072) and kv == 'q8_0' and load_mode == 'mmap'
+                 and microbatch == 64 and not strict_weights and warmup):
+             raise ValueError('Invalid Qwen4 profile')
+         production_mtp = True
+@@ -93,7 +93,7 @@
+         '--cache-type-k', kv, '--cache-type-v', kv, '--cache-ram', cache,
+         '-b', '256' if production_mtp else '512', '-ub', str(microbatch), '--spec-type', 'draft-mtp' if mtp else 'none',
+     ]
+-    if backend == 'rtx-27b' and (context == 131072 or qwen4):
++    if production_mtp:
+         args.extend(('--ctx-checkpoints', '8'))
+     if rp:
+         args.extend(('--ctx-checkpoints', '4'))
+--- a/Start-AWACController.ps1
++++ b/Start-AWACController.ps1
+@@ -65,3 +65,3 @@
+             raise RuntimeError('Native runtime dependency fingerprint changed: '+name)
+-    native_pins={'residency_diagnostics': 'AB420776B30F8A7A4A9FC03273E144DE46216D1D17F64348C1DE5AB041F5BD26', 'storage_acceptance': '41846A72E8D0714ACB4E96C7F091808638E6C8E8E7E89D07021DE4938A87A5C9', 'native_chat': '7378AB8B5D7568C0188FBD1E5CAAF05FDF47085839D3F72817DA3BF8B313BA00', 'residency_control': '0C31364A40EC1855CBF90C8CB833E7AA4B99567882665392773ED2F38A1C8BD7', 'native_endpoint': '84B2D47D1DF8BC18387C35B19DAE8D31C9C86CB87E0E7825BF17F0CD0336D13B', 'native_job': '0D8C9BE8849CFDDDEE492F5E634FD48A6EE2D64DD83491E7F3E28E8B859C1A64', 'runner_profile': '44A58ED2FEA09262EB17E1E73787E76C515F265EA9653E96C9C6A5FD0FCFE74D', 'native_runner': '30B44446108A345BFBED19D59BD439162A70B59F9D6D2ADFE414D51DD364B2CA', 'residency_inputs': 'AB39ACFD9918E725AC7347249958FBBE80368582DC81F90287A385292BDFF8C6', 'residency_journal': '8B12F0C591B53754F83F3AD5AE55C3926ADB612A00DFDDDC1446E3D82FC3B50B', 'residency_transition': '6480F16C6A3A054E1A51F4D45DB49AC4666C9892DD05E4FC3DCE108B3594701F', 'residency_client': 'F4A64ADC51D1D73E2902D98E011947FBA637B820E941B69525D5BE9EFB4310F7', 'residency_requests': 'CF8F62C71F6E8E4FFCD19FD459F2AA966EB78AB6B4F1340187A0290F35EDC80B', 'gateway': '127FF3E0780DCB5B0D08B311684E62FB9F1D61B7E02E43CD5D6E385960D58687', 'pocketrisu': 'CFE43F09DE66FA81D96DB8D9D0F80954CD0C4FCA3BA9A0AF12B39C386CF02950', 'residency_runtime': '21834281EB44F0EEC1871C481037D1452FF996B52753041A3CCAF2869BC1EBDF', 'production_native_factory': '6F2AA4F5F894285980DFD030218A4C410A8554DC91FF92A31BFD53A1E9604669', 'relay_projection_image': '609B227F61A542849F685E4661DE572BF0ADB7EC3BF41C3EBEDC92279E4BE860', 'native_27b_benchmark': '1829BC3A0C74A90B66F45A40AB081377452C5627416EC16180592A15C5CFFEA1', 'benchmark_requests': '1E1C85E75C942A307960A53221CE8EC8D77FADB2318196F9C6255C04A66ED37B', 'benchmark_worker': 'E0E9BB0FA16CC73B469AE95AA53E1585DA8C1176C9C6FE5E33216291A7AC7C67'}
++    native_pins={'residency_diagnostics': 'AB420776B30F8A7A4A9FC03273E144DE46216D1D17F64348C1DE5AB041F5BD26', 'storage_acceptance': '41846A72E8D0714ACB4E96C7F091808638E6C8E8E7E89D07021DE4938A87A5C9', 'native_chat': '7378AB8B5D7568C0188FBD1E5CAAF05FDF47085839D3F72817DA3BF8B313BA00', 'residency_control': '0C31364A40EC1855CBF90C8CB833E7AA4B99567882665392773ED2F38A1C8BD7', 'native_endpoint': '84B2D47D1DF8BC18387C35B19DAE8D31C9C86CB87E0E7825BF17F0CD0336D13B', 'native_job': '0D8C9BE8849CFDDDEE492F5E634FD48A6EE2D64DD83491E7F3E28E8B859C1A64', 'runner_profile': '189645DE280A0F456BE0CFC4608A1BDF4323384AD32211D9EF411F0E10796740', 'native_runner': '5099D83F0E8BF1B7563406D12DB93F1DA4006A19FC12C61B828C4279A38A5C2C', 'residency_inputs': 'AB39ACFD9918E725AC7347249958FBBE80368582DC81F90287A385292BDFF8C6', 'residency_journal': '8B12F0C591B53754F83F3AD5AE55C3926ADB612A00DFDDDC1446E3D82FC3B50B', 'residency_transition': '6480F16C6A3A054E1A51F4D45DB49AC4666C9892DD05E4FC3DCE108B3594701F', 'residency_client': 'F4A64ADC51D1D73E2902D98E011947FBA637B820E941B69525D5BE9EFB4310F7', 'residency_requests': 'CF8F62C71F6E8E4FFCD19FD459F2AA966EB78AB6B4F1340187A0290F35EDC80B', 'gateway': '127FF3E0780DCB5B0D08B311684E62FB9F1D61B7E02E43CD5D6E385960D58687', 'pocketrisu': 'CFE43F09DE66FA81D96DB8D9D0F80954CD0C4FCA3BA9A0AF12B39C386CF02950', 'residency_runtime': '32C361F18138A04729958F2DF3387B3CB5679B170FFCC7E0C321AE5AFCF93DCF', 'production_native_factory': '596BB0690E4D25CA2FC7A35A56AF651955278B9A09062A9B8DD1AEB72491375B', 'relay_projection_image': '609B227F61A542849F685E4661DE572BF0ADB7EC3BF41C3EBEDC92279E4BE860', 'native_27b_benchmark': '1829BC3A0C74A90B66F45A40AB081377452C5627416EC16180592A15C5CFFEA1', 'benchmark_requests': '1E1C85E75C942A307960A53221CE8EC8D77FADB2318196F9C6255C04A66ED37B', 'benchmark_worker': 'E0E9BB0FA16CC73B469AE95AA53E1585DA8C1176C9C6FE5E33216291A7AC7C67'}
+     for name,digest in native_pins.items():
