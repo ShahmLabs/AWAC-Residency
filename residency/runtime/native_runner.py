@@ -2,7 +2,6 @@
 import ctypes
 from ctypes import wintypes
 from datetime import datetime, timedelta, timezone
-import hashlib
 import http.client
 import json
 import os
@@ -56,12 +55,12 @@ class NativeRunner:
         self.executable = Path(executable)
         self.dll = Path(backend_dll)
         self.state_dir = Path(state_dir)
+        from residency_inputs import sha
         for path, expected in ((self.executable, executable_sha256), (self.dll, backend_sha256)):
             if path.is_symlink() or not path.is_file():
                 raise RuntimeError('Approved native binary missing or redirected')
-            with path.open('rb') as file:
-                if hashlib.file_digest(file, 'sha256').hexdigest().upper() != expected.upper():
-                    raise RuntimeError('Approved native binary fingerprint changed')
+            if sha(path).upper() != expected.upper():
+                raise RuntimeError('Approved native binary fingerprint changed')
         if self.executable.parent not in self.dll.parents:
             raise RuntimeError('Native backend DLL is outside the approved runtime')
         self.sha256 = executable_sha256.upper()
@@ -130,6 +129,8 @@ class NativeRunner:
                                     load_mode=load_mode, microbatch=microbatch, strict_weights=strict_weights,
                                     warmup=warmup is not False, mtp=mtp)
             model = args[args.index('--alias')+1]
+            from residency_inputs import wait_for_read_headroom
+            wait_for_read_headroom()
             self.job = Job()
             log = self.key_file.with_suffix('.log')
             with log.open('xb') as output:

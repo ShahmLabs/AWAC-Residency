@@ -1,27 +1,130 @@
 """Verify and hold the exact Windows files used by native residency."""
+from contextlib import contextmanager
 import ctypes as C
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import threading
 import time
 
 
+# C: and D: share the Fanxiang S880E. WinSAT measured 4491.889 MB/s sequential.
+# Keep the existing stricter verifier ceiling even on an otherwise idle disk.
+_READ_BUDGET = 4_491_000_000 // 2
+_MAX_VERIFY = 256 * 1024**2
+_SAMPLE_SECONDS = 0.1
+_read_lock = threading.Lock()
+
+
+class _CounterValue(C.Structure):
+    _fields_ = [('status', C.c_uint32), ('value', C.c_double)]
+
+
+class _DiskReads:
+    def __init__(self):
+        self.pdh = C.WinDLL('pdh.dll', winmode=0x800)
+        self.query = C.c_void_p()
+        self.counters = []
+        if self.pdh.PdhOpenQueryW(None, 0, C.byref(self.query)):
+            raise OSError('Cannot open disk counters')
+        try:
+            for metric in ('Disk Read Bytes/sec', '% Disk Read Time'):
+                counter = C.c_void_p()
+                name = '\\PhysicalDisk(0 C: D:)\\' + metric
+                if self.pdh.PdhAddEnglishCounterW(self.query, name, 0, C.byref(counter)):
+                    raise OSError('Cannot register disk counter')
+                self.counters.append(counter)
+            self.collect()
+        except OSError:
+            self.close()
+            raise
+
+    def close(self):
+        self.pdh.PdhCloseQuery(self.query)
+
+    def collect(self):
+        if self.pdh.PdhCollectQueryData(self.query):
+            raise OSError('Cannot sample disk counters')
+
+    def sample(self):
+        self.collect()
+        values = []
+        for counter in self.counters:
+            value = _CounterValue()
+            # PDH_FMT_DOUBLE | PDH_FMT_NOCAP100. Overlapping reads can exceed 100%.
+            if (self.pdh.PdhGetFormattedCounterValue(counter, 0x8200, None, C.byref(value))
+                    or value.status not in (0, 1)):
+                raise OSError('Invalid disk counter sample')
+            values.append(value.value)
+        return values
+
+
+def _read_rate(bytes_per_second, read_percent):
+    remaining = _READ_BUDGET - bytes_per_second
+    # Avoid a long sleep for a single chunk when almost no bandwidth remains.
+    if read_percent >= 50 or remaining < 16 * 1024**2:
+        return 0
+    return min(_MAX_VERIFY, remaining)
+
+
+@contextmanager
+def _read_window(monitor=True):
+    with _read_lock:
+        disk = None
+        if monitor and os.name == 'nt':
+            try:
+                disk = _DiskReads()
+            except OSError:
+                pass
+        try:
+            if disk:
+                time.sleep(_SAMPLE_SECONDS)
+            yield disk
+        finally:
+            if disk:
+                disk.close()
+
+
+def _available_rate(disk):
+    if not disk:
+        return _MAX_VERIFY // 2
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            rate = _read_rate(*disk.sample())
+        except OSError:
+            return _MAX_VERIFY // 2
+        if rate:
+            return rate
+        if time.monotonic() >= deadline:
+            raise TimeoutError('SSD read budget occupied for 30 seconds')
+        time.sleep(_SAMPLE_SECONDS)
+
+
+def wait_for_read_headroom():
+    with _read_window() as disk:
+        _available_rate(disk)
+
+
 def sha(path):
-    with path.open('rb') as file:
-        if path.stat().st_size < 16 * 1024**2:
-            return hashlib.file_digest(file, 'sha256').hexdigest()
-        # Pace each chunk independently so stalls never accumulate burst credit.
+    # Serialize verification across runners. Stalls never accumulate burst credit.
+    size = path.stat().st_size
+    with _read_window(size >= 1024**2) as disk, path.open('rb') as file:
         digest = hashlib.sha256()
-        buffer = bytearray(2 * 1024**2)
-        view = memoryview(buffer)
+        view = memoryview(bytearray(min(1024**2, size or 1)))
+        next_sample = 0
         while True:
+            if time.monotonic() >= next_sample:
+                rate = _available_rate(disk)
+                next_sample = time.monotonic() + _SAMPLE_SECONDS
             start = time.monotonic()
-            count = file.readinto(buffer)
+            count = file.readinto(view)
             if not count:
                 return digest.hexdigest()
             digest.update(view[:count])
-            delay = count / (256 * 1024**2) - (time.monotonic() - start)
+            delay = count / rate - (time.monotonic() - start)
             if delay > 0:
                 time.sleep(delay)
 
