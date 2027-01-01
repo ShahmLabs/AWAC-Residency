@@ -1,0 +1,123 @@
+--- a/state/native-residency/code-direct-27b-v1/residency_runtime.py
++++ b/state/native-residency/code-direct-27b-v1/residency_runtime.py
+@@ -15,7 +15,8 @@
+ from renewal import Renewal
+ from residency_client import ResidencyClient
+ from residency_control import MODEL_QWEN4, ResidencyControl
+-from residency_requests import LargeLoadRolledBack, RpRolledBack, ResidencyRequests
++from residency_requests import (LargeLoadRolledBack, RpRolledBack, ResidencyRequests,
++                                PRESSURE_RECOVERY_RAM_MIB, RECOVERY_COMMIT_MIB)
+ from pocketrisu import PocketRisu
+ from residency_transition import (close_and_drain, crashed_backends, handoff_profile,
+                                   recover_backends, stop_owned, switch_profile)
+@@ -165,6 +166,7 @@
+         self.pressure_probe = pressure_probe
+         self.rp_pressure = RpMemoryPressure(ram_total_mib)
+         self.pressure_sample_at = 0
++        self.compact_ready_since = None
+         # Frontend lifecycle is independent of model residency and maintenance.
+         # The optional HTTP observation is read-only and never participates in admission.
+         self.frontend = FrontendHealth()
+@@ -352,10 +354,15 @@
+             if profile in RP_PROFILES or self.journal.active()['profile'] in RP_PROFILES:
+                 return self._rp_switch(profile, progress)
+
++            keep_compact = (profile == 'normal' and self.pressure_probe is not None
++                            and self.requests.pressure_held and self.requests.pressure_context is None)
++            self.compact_ready_since = None
++
+             def handoff(target):
+                 return handoff_profile(self.journal, self.renewal, self.endpoints, self.runners,
+                                        self.settings, target, self.owner_sid, uuid.uuid4().hex,
+-                                       self.verify_release, self.free_vram, progress=progress)
++                                       self.verify_release, self.free_vram, progress=progress,
++                                       keep_compact=keep_compact)
+
+             try:
+                 if profile == 'large' and self.journal.active()['profile'] == 'large':
+@@ -385,7 +392,7 @@
+                     if restored:
+                         raise LargeLoadRolledBack('27B load failed; RTX 4B restored') from error
+                 raise
+-            if profile == 'normal':
++            if result['profile'] == 'normal':
+                 self._configure_large_context()
+             return result
+
+@@ -409,6 +416,7 @@
+                 # Re-verify both placements without touching the frontend.
+                 return self._rp_switch(current['profile'] if desired else 'normal', progress)
+             if current['profile'] in ('large', 'compact') and not desired:
++                self.settings['rtx-4b']['context'] = self._solo_target()
+                 failed = crashed_backends(current, self.endpoints, self.runners, True)
+                 if 'rtx-4b-small' in failed:
+                     progress('restore:rtx-4b')
+@@ -424,6 +432,16 @@
+             return recover_backends(self.journal, self.renewal, self.endpoints, self.runners,
+                                     self.settings, desired, self.verify_release, self.free_vram, progress)
+
++    def _compact_headroom(self, now, gap, ram, vram, commit):
++        # Keep the verified helper serving while a competing workload peaks.
++        if (ram < PRESSURE_RECOVERY_RAM_MIB or commit < RECOVERY_COMMIT_MIB or vram < 6144
++                or self.control.gate.active):
++            self.compact_ready_since = None
++            return False
++        if self.compact_ready_since is None or gap > RP_MAX_SAMPLE_GAP:
++            self.compact_ready_since = now
++        return now - self.compact_ready_since >= 30
++
+     def poll(self):
+         requests = self.requests
+         if requests is not None:
+@@ -431,6 +449,9 @@
+                 current = self.journal.active()
+                 if current is None:
+                     return False
++                if (current['profile'] == 'compact' and not desired and requests.pressure_held
++                        and self.pressure_probe is not None):
++                    return bool(crashed_backends(current, self.endpoints, self.runners, False))
+                 if current['profile'] == 'normal':
+                     if desired or requests.pressure_held or self.control.gate.active:
+                         return False
+@@ -452,8 +473,20 @@
+                 return recovering
+             now = time.monotonic()
+             if self.pressure_probe is not None and requests.monitor_pressure() and now - self.pressure_sample_at >= RP_SAMPLE_SECONDS:
++                gap = now - self.pressure_sample_at
+                 self.pressure_sample_at = now
+                 current = self.journal.active()
++                if current and current['profile'] == 'compact' and requests.pressure_held:
++                    try:
++                        sample = self.pressure_probe(include_commit=True)
++                    except Exception:
++                        self.compact_ready_since = None
++                        return None
++                    if self._compact_headroom(now, gap, *sample):
++                        return requests.watch(lambda desired: not desired and requests.pressure_held
++                                              and not self.control.gate.active and self.journal.active() == current,
++                                              self._recover)
++                    return None
+                 if current and current['profile'] in RP_PROFILES:
+                     try:
+                         ram, vram = self.pressure_probe()
+--- a/state/native-residency/code-direct-27b-v1/residency_transition.py
++++ b/state/native-residency/code-direct-27b-v1/residency_transition.py
+@@ -167,7 +167,8 @@
+
+
+ def handoff_profile(journal, renewal, endpoints, runners, settings, profile, owner_sid,
+-                    correlation_id, verify_release, free_vram, drain_timeout=45, progress=lambda _: None):
++                    correlation_id, verify_release, free_vram, drain_timeout=45, progress=lambda _: None,
++                    *, keep_compact=False):
+     """Switch a live profile while preserving the currently routed 4B.
+
+     The caller serializes requests, recovery and handoffs under the host and WUD locks.
+@@ -235,6 +236,8 @@
+             current = activate('large', 'rtx-27b')
+         else:
+             retire('rtx-27b', current)
++            if keep_compact and not crashed_backends(current, endpoints, runners, False):
++                return current
+             current = activate('normal', 'rtx-4b')
+     if profile == 'normal':
+         retire('rtx-4b-small', current)
