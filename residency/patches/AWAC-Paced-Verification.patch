@@ -1,0 +1,140 @@
+--- a/state/native-residency/code-direct-27b-v1/residency_inputs.py
++++ b/state/native-residency/code-direct-27b-v1/residency_inputs.py
+@@ -5,9 +5,24 @@
+ from pathlib import Path
+ import re
++import time
+
+
+ def sha(path):
+     with path.open('rb') as file:
+-        return hashlib.file_digest(file, 'sha256').hexdigest()
++        if path.stat().st_size < 16 * 1024**2:
++            return hashlib.file_digest(file, 'sha256').hexdigest()
++        # Pace each chunk independently so stalls never accumulate burst credit.
++        digest = hashlib.sha256()
++        buffer = bytearray(2 * 1024**2)
++        view = memoryview(buffer)
++        while True:
++            start = time.monotonic()
++            count = file.readinto(buffer)
++            if not count:
++                return digest.hexdigest()
++            digest.update(view[:count])
++            delay = count / (256 * 1024**2) - (time.monotonic() - start)
++            if delay > 0:
++                time.sleep(delay)
+
+
+@@ -50,5 +65,5 @@
+
+
+-def verify_input(path, expected, protect, size=None):
++def verify_input(path, expected, protect, size=None, *, pending=None):
+     if not isinstance(expected, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
+         raise ValueError('Native input SHA256 is required')
+@@ -57,12 +72,15 @@
+     if not path.is_file() or (size is not None and path.stat().st_size != size):
+         raise RuntimeError('Approved native input size changed')
+-    if sha(path) != expected.lower():
++    if pending is not None:
++        pending[path] = expected
++    elif sha(path) != expected.lower():
+         raise RuntimeError('Approved native input fingerprint changed')
+     return path
+
+
+-def model_files(root, manifest, inventory, protect):
++def model_files(root, manifest, inventory, protect, *, pending=None):
+     def verify(relative, size=None):
+-        return verify_input(root / safe_relative(relative), inventory[relative], protect, size)
++        return verify_input(root / safe_relative(relative), inventory[relative], protect, size,
++                            pending=pending if size is not None else None)
+
+     config = json.loads(verify(manifest).read_text(encoding='utf-8-sig'))
+--- a/state/native-residency/code-direct-27b-v1/production_native_factory.py
++++ b/state/native-residency/code-direct-27b-v1/production_native_factory.py
+@@ -177,7 +177,16 @@
+             data_key = verify_input(private / 'relay.key', spec['relay_sha256'], protect).read_text(encoding='ascii').strip()
+
++            # All catalog handles deny writes and replacement until inputs closes.
++            pending = {}
++
++            def verify_catalog(weights, projector):
++                for path in (Path(weights), Path(projector)):
++                    if pending[path] is not None:
++                        verify_input(path, pending[path], protect)
++                        pending[path] = None
++
+             files = {}
+             files[MODEL_4B], manifest = model_files(Path(spec['model_root']), spec['manifests'][MODEL_4B],
+-                                                    spec['model_inventory'], protect)
++                                                    spec['model_inventory'], protect, pending=pending)
+             metadata = spec['metadata'][MODEL_4B]
+             size = manifest['config']['size'] + sum(layer['size'] for layer in manifest['layers']
+@@ -188,6 +197,6 @@
+                 raise RuntimeError('Approved 4B metadata does not match the manifest')
+
+-            weights_27b = verify_input(WEIGHTS_27B, WEIGHTS_27B_SHA256, protect, 15534067200)
+-            projector_27b = verify_input(PROJECTOR_27B, PROJECTOR_27B_SHA256, protect, 931145920)
++            weights_27b = verify_input(WEIGHTS_27B, WEIGHTS_27B_SHA256, protect, 15534067200, pending=pending)
++            projector_27b = verify_input(PROJECTOR_27B, PROJECTOR_27B_SHA256, protect, 931145920, pending=pending)
+             files[MODEL_27B] = dict(weights=str(weights_27b), projector=str(projector_27b))
+             metadata_27b = spec['metadata'][MODEL_27B]
+@@ -273,14 +282,14 @@
+                     continue
+                 large = backend == 'rtx-27b'
+-                load_mode = 'dio' if backend != 'rtx-4b-rp' else 'mmap'
++                load_mode = 'mmap' if backend in ('rtx-4b', 'rtx-4b-rp') else 'dio'
+                 settings[backend] = dict(files[MODEL_27B if large else MODEL_4B], port=port,
+                                          context=131072 if large else CONTEXT_4B[backend],
+                                          kv='q4_0' if large else KV_4B[backend],
+                                          load_mode=load_mode, microbatch=64 if large else 512,
+-                                         strict_weights=large, warmup=True if large else None,
++                                         verify_catalog=verify_catalog, strict_weights=large, warmup=True if large else None,
+                                          check=rp_runner_check if backend == 'rtx-4b-rp' else runner_check)
+
+             # Both 4B placements keep the public model alias.
+-            solo = verify_input(SOLO_4B, SOLO_4B_SHA256, protect, 4482403136)
++            solo = verify_input(SOLO_4B, SOLO_4B_SHA256, protect, 4482403136, pending=pending)
+             settings['rtx-4b']['weights'] = str(solo)
+             base = spec['metadata'][MODEL_4B]
+@@ -290,5 +299,5 @@
+                 details=dict(base['details'], quantization_level='Q8_0'))
+
+-            compact = verify_input(COMPACT_4B, COMPACT_4B_SHA256, protect, 1821559616)
++            compact = verify_input(COMPACT_4B, COMPACT_4B_SHA256, protect, 1821559616, pending=pending)
+             settings['rtx-4b-small'].update(weights=str(compact), microbatch=64)
+             spec['metadata']['rtx-4b-small'] = dict(
+@@ -351,5 +360,5 @@
+             qsettings = dict(settings['rtx-27b'], weights=str(QWEN4_ROOT / QWEN4_FILES[0][0]),
+                              projector=str(QWEN4_ROOT / QWEN4_FILES[2][0]), load_mode='mmap', strict_weights=False,
+-                             verify_weights=verify_qwen4, qwen4=True, timeout=180)
++                             verify_catalog=None, verify_weights=verify_qwen4, qwen4=True, timeout=180)
+             runtime = NativeResidencyRuntime(journal, runners, settings, spec['metadata'], owner, data_key=data_key,
+                                              listen_port=spec['listen_port'], permitted=permitted,
+--- a/state/native-residency/code-direct-27b-v1/native_runner.py
++++ b/state/native-residency/code-direct-27b-v1/native_runner.py
+@@ -192,5 +192,5 @@
+     def _start(self, backend, weights, projector, port, context, kv, timeout=120, check=None, *,
+               load_mode='mmap', microbatch=512, strict_weights=False, warmup=None, mtp=False,
+-              draft=0, verify_weights=None, qwen4=False):
++              draft=0, verify_weights=None, qwen4=False, verify_catalog=None):
+         if self.job is not None:
+             raise RuntimeError('Native runner already owns a process')
+@@ -199,4 +199,6 @@
+                 raise RuntimeError('Missing roleplay admission probe')
+             check()
++        if verify_catalog is not None:
++            verify_catalog(weights, projector)
+         if qwen4 and (backend != 'rtx-27b' or Path(weights) != verify_weights()):
+             raise RuntimeError('Qwen4 weight verification failed')
+--- a/Start-AWACController.ps1
++++ b/Start-AWACController.ps1
+@@ -63,5 +63,5 @@
+         if hashlib.sha256((root/(name+'.py')).read_bytes()).hexdigest().upper()!=digest:
+             raise RuntimeError('Native runtime dependency fingerprint changed: '+name)
+-    native_pins={'residency_diagnostics': 'AB420776B30F8A7A4A9FC03273E144DE46216D1D17F64348C1DE5AB041F5BD26', 'storage_acceptance': '41846A72E8D0714ACB4E96C7F091808638E6C8E8E7E89D07021DE4938A87A5C9', 'native_chat': '5995B4B2DBE274CE7FDA0A7DF74A3146F884D7942499EFC08DE6B85FB01EB4A1', 'residency_control': '0C31364A40EC1855CBF90C8CB833E7AA4B99567882665392773ED2F38A1C8BD7', 'native_endpoint': '84B2D47D1DF8BC18387C35B19DAE8D31C9C86CB87E0E7825BF17F0CD0336D13B', 'native_job': '0D8C9BE8849CFDDDEE492F5E634FD48A6EE2D64DD83491E7F3E28E8B859C1A64', 'runner_profile': '44A58ED2FEA09262EB17E1E73787E76C515F265EA9653E96C9C6A5FD0FCFE74D', 'native_runner': '0EFDC7E03594CAEC7E1712E6491DF7CFE9B4372A2CAF7BBAAA086FDC260FAF21', 'residency_inputs': '3D09D7CAC66BA9F6A851B0B384043F7C68D50E13BDC8032D4925ECDF2469D6C3', 'residency_journal': '8B12F0C591B53754F83F3AD5AE55C3926ADB612A00DFDDDC1446E3D82FC3B50B', 'residency_transition': '6480F16C6A3A054E1A51F4D45DB49AC4666C9892DD05E4FC3DCE108B3594701F', 'residency_client': 'F4A64ADC51D1D73E2902D98E011947FBA637B820E941B69525D5BE9EFB4310F7', 'residency_requests': 'CF8F62C71F6E8E4FFCD19FD459F2AA966EB78AB6B4F1340187A0290F35EDC80B', 'gateway': '127FF3E0780DCB5B0D08B311684E62FB9F1D61B7E02E43CD5D6E385960D58687', 'pocketrisu': 'CFE43F09DE66FA81D96DB8D9D0F80954CD0C4FCA3BA9A0AF12B39C386CF02950', 'residency_runtime': '21834281EB44F0EEC1871C481037D1452FF996B52753041A3CCAF2869BC1EBDF', 'production_native_factory': 'F9E7EAAEEE83D5D32A6071C7A3F94FBA2B6E6006B5C05F8F156C89E4C2D1DBF9', 'relay_projection_image': '609B227F61A542849F685E4661DE572BF0ADB7EC3BF41C3EBEDC92279E4BE860', 'native_27b_benchmark': '1829BC3A0C74A90B66F45A40AB081377452C5627416EC16180592A15C5CFFEA1', 'benchmark_requests': '1E1C85E75C942A307960A53221CE8EC8D77FADB2318196F9C6255C04A66ED37B', 'benchmark_worker': 'E0E9BB0FA16CC73B469AE95AA53E1585DA8C1176C9C6FE5E33216291A7AC7C67'}
++    native_pins={'residency_diagnostics': 'AB420776B30F8A7A4A9FC03273E144DE46216D1D17F64348C1DE5AB041F5BD26', 'storage_acceptance': '41846A72E8D0714ACB4E96C7F091808638E6C8E8E7E89D07021DE4938A87A5C9', 'native_chat': '5995B4B2DBE274CE7FDA0A7DF74A3146F884D7942499EFC08DE6B85FB01EB4A1', 'residency_control': '0C31364A40EC1855CBF90C8CB833E7AA4B99567882665392773ED2F38A1C8BD7', 'native_endpoint': '84B2D47D1DF8BC18387C35B19DAE8D31C9C86CB87E0E7825BF17F0CD0336D13B', 'native_job': '0D8C9BE8849CFDDDEE492F5E634FD48A6EE2D64DD83491E7F3E28E8B859C1A64', 'runner_profile': '44A58ED2FEA09262EB17E1E73787E76C515F265EA9653E96C9C6A5FD0FCFE74D', 'native_runner': '673007C3031DD23F7A7D85514B26FE64018F3D9E77E266E582F8CC42D9E0D49D', 'residency_inputs': 'C2939A86F6BF576C8EA52B8BD793CEDA0FB6E82AD6CD564956BB09B14F2C7B58', 'residency_journal': '8B12F0C591B53754F83F3AD5AE55C3926ADB612A00DFDDDC1446E3D82FC3B50B', 'residency_transition': '6480F16C6A3A054E1A51F4D45DB49AC4666C9892DD05E4FC3DCE108B3594701F', 'residency_client': 'F4A64ADC51D1D73E2902D98E011947FBA637B820E941B69525D5BE9EFB4310F7', 'residency_requests': 'CF8F62C71F6E8E4FFCD19FD459F2AA966EB78AB6B4F1340187A0290F35EDC80B', 'gateway': '127FF3E0780DCB5B0D08B311684E62FB9F1D61B7E02E43CD5D6E385960D58687', 'pocketrisu': 'CFE43F09DE66FA81D96DB8D9D0F80954CD0C4FCA3BA9A0AF12B39C386CF02950', 'residency_runtime': '21834281EB44F0EEC1871C481037D1452FF996B52753041A3CCAF2869BC1EBDF', 'production_native_factory': '065501AF14DFF18CAC9CFB216D92ABFEFC5991CAD2F3C6F0E404498AF550EB2A', 'relay_projection_image': '609B227F61A542849F685E4661DE572BF0ADB7EC3BF41C3EBEDC92279E4BE860', 'native_27b_benchmark': '1829BC3A0C74A90B66F45A40AB081377452C5627416EC16180592A15C5CFFEA1', 'benchmark_requests': '1E1C85E75C942A307960A53221CE8EC8D77FADB2318196F9C6255C04A66ED37B', 'benchmark_worker': 'E0E9BB0FA16CC73B469AE95AA53E1585DA8C1176C9C6FE5E33216291A7AC7C67'}
+     for name,digest in native_pins.items():
+         path=root/'state'/'native-residency'/'code-direct-27b-v1'/(name+'.py'); raw=path.read_bytes()

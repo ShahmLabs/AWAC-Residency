@@ -4,11 +4,26 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import time
 
 
 def sha(path):
     with path.open('rb') as file:
-        return hashlib.file_digest(file, 'sha256').hexdigest()
+        if path.stat().st_size < 16 * 1024**2:
+            return hashlib.file_digest(file, 'sha256').hexdigest()
+        # Pace each chunk independently so stalls never accumulate burst credit.
+        digest = hashlib.sha256()
+        buffer = bytearray(2 * 1024**2)
+        view = memoryview(buffer)
+        while True:
+            start = time.monotonic()
+            count = file.readinto(buffer)
+            if not count:
+                return digest.hexdigest()
+            digest.update(view[:count])
+            delay = count / (256 * 1024**2) - (time.monotonic() - start)
+            if delay > 0:
+                time.sleep(delay)
 
 
 def no_reparse(path):
@@ -49,21 +64,24 @@ def protect_inputs(api, stack):
     return lambda path: hold(path, False)
 
 
-def verify_input(path, expected, protect, size=None):
+def verify_input(path, expected, protect, size=None, *, pending=None):
     if not isinstance(expected, str) or not re.fullmatch(r'[a-fA-F0-9]{64}', expected):
         raise ValueError('Native input SHA256 is required')
     protect(path)
     no_reparse(path)
     if not path.is_file() or (size is not None and path.stat().st_size != size):
         raise RuntimeError('Approved native input size changed')
-    if sha(path) != expected.lower():
+    if pending is not None:
+        pending[path] = expected
+    elif sha(path) != expected.lower():
         raise RuntimeError('Approved native input fingerprint changed')
     return path
 
 
-def model_files(root, manifest, inventory, protect):
+def model_files(root, manifest, inventory, protect, *, pending=None):
     def verify(relative, size=None):
-        return verify_input(root / safe_relative(relative), inventory[relative], protect, size)
+        return verify_input(root / safe_relative(relative), inventory[relative], protect, size,
+                            pending=pending if size is not None else None)
 
     config = json.loads(verify(manifest).read_text(encoding='utf-8-sig'))
     paths = {}
